@@ -599,6 +599,11 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
             return; // Already removed
         }
 
+        // Single chokepoint for group teardown — tear down group-level decorations
+        // (nameplate) here so every caller (destroy, MinecartGroup.remove(int) on
+        // empty, split-becomes-empty, ...) cleans up, not just /train destroy.
+        this.attachmentController.notifyGroupRemoved();
+
         GroupRemoveEvent.call(this);
         this.clear();
         if (this.prop != null) {
@@ -609,7 +614,6 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
     }
 
     public void destroy() {
-        this.attachmentController.notifyGroupRemoved();
         List<MinecartMember<?>> copy = new ArrayList<MinecartMember<?>>(this);
         for (MinecartMember<?> mm : copy) {
             mm.getEntity().remove();
