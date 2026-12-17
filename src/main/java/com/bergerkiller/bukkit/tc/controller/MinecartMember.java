@@ -79,6 +79,7 @@ import com.bergerkiller.bukkit.tc.controller.components.RailTrackerMember;
 import com.bergerkiller.bukkit.tc.controller.components.SignTracker;
 import com.bergerkiller.bukkit.tc.controller.components.SignTrackerMember;
 import com.bergerkiller.bukkit.tc.controller.components.SoundLoop;
+import com.bergerkiller.bukkit.tc.controller.components.SurfaceTrackerMember;
 import com.bergerkiller.bukkit.tc.controller.components.WheelTrackerMember;
 import com.bergerkiller.bukkit.tc.exception.GroupUnloadedException;
 import com.bergerkiller.bukkit.tc.exception.MemberMissingException;
@@ -115,6 +116,7 @@ public abstract class MinecartMember<T extends CommonMinecart<?>> extends Entity
     private final ActionTrackerMember actionTracker;
     private final RailTrackerMember railTrackerMember;
     private final WheelTrackerMember wheelTracker;
+    private final SurfaceTrackerMember surfaceTracker;
     private final AttachmentControllerMember attachmentController;
     private final ToggledState railActivated = new ToggledState(false);
     public boolean vertToSlope = false;
@@ -127,7 +129,6 @@ public abstract class MinecartMember<T extends CommonMinecart<?>> extends Entity
     private BlockFace directionTo;
     private BlockFace directionFrom = null;
     private boolean ignoreAllCollisions = false;
-    private int collisionEnterTimer = 0;
     private CartProperties properties;
     private final List<PersistentCartAttribute<? super T>> persistentCartAttributes = new ArrayList<>();
     private Map<UUID, AtomicInteger> collisionIgnoreTimes = new HashMap<>();
@@ -166,6 +167,7 @@ public abstract class MinecartMember<T extends CommonMinecart<?>> extends Entity
         this.actionTracker = new ActionTrackerMember(this);
         this.railTrackerMember = new RailTrackerMember(this);
         this.wheelTracker = new WheelTrackerMember(this);
+        this.surfaceTracker = new SurfaceTrackerMember(this);
         this.attachmentController = new AttachmentControllerMember(this);
 
         // Persistent data attributes that are available for all Minecart types
@@ -555,6 +557,15 @@ public abstract class MinecartMember<T extends CommonMinecart<?>> extends Entity
     }
 
     /**
+     * Gets the Surface Tracker that keeps track of what surfaces players are on for this cart.
+     *
+     * @return surface tracker
+     */
+    public SurfaceTrackerMember getSurfaces() {
+        return surfaceTracker;
+    }
+
+    /**
      * Gets the controller for the attachments configured for this cart
      *
      * @return attachment controller
@@ -845,21 +856,26 @@ public abstract class MinecartMember<T extends CommonMinecart<?>> extends Entity
     }
 
     /**
-     * Checks whether mobs/players are allowed to automatically (by collision) enter
-     * this Minecart
+     * Checks whether an entity is allowed to automatically enter this Minecart.
+     * The cooldown is tracked train-wide, across all carts in this member's group.
      *
-     * @return True if entities can enter, False if not
+     * @param entity Entity to check
+     * @return True if this entity can enter, False if not
      */
-    public boolean canCollisionEnter() {
-        return collisionEnterTimer == 0;
+    public boolean canAutomatedEnter(Entity entity) {
+        return this.group == null || this.group.canAutomatedEnter(entity);
     }
 
     /**
-     * Resets the enter collision timer, waiting the tick time as configured before
-     * taking in new entities when colliding with them.
+     * Resets the automated enter timer for one entity, waiting the configured
+     * tick delay before that entity can automatically enter this train again.
+     *
+     * @param entity Entity for which to reset the automated enter timer
      */
-    public void resetCollisionEnter() {
-        this.collisionEnterTimer = TCConfig.collisionReEnterDelay;
+    public void resetAutomatedEnterTimer(Entity entity) {
+        if (this.group != null) {
+            this.group.resetAutomatedEnterTimer(entity);
+        }
     }
 
     /*
@@ -1800,8 +1816,11 @@ public abstract class MinecartMember<T extends CommonMinecart<?>> extends Entity
      * Ejects the passenger of this Minecart
      */
     public void eject() {
+        List<Entity> oldPassengers = new ArrayList<>(getEntity().getPassengers());
         getEntity().eject();
-        this.resetCollisionEnter();
+        for (Entity oldPassenger : oldPassengers) {
+            this.resetAutomatedEnterTimer(oldPassenger);
+        }
     }
 
     /**
@@ -1908,7 +1927,7 @@ public abstract class MinecartMember<T extends CommonMinecart<?>> extends Entity
         if (this.group != null) {
             CollisionOptions collision = this.group.getProperties().getCollision();
             setEntityCollisionEnabled(collision.collidesWithEntities());
-            setBlockCollisionEnabled(collision.blockMode() == CollisionMode.DEFAULT);
+            setBlockCollisionEnabled(collision.isBlockCollisionEnabled());
         }
     }
 
@@ -2032,10 +2051,6 @@ public abstract class MinecartMember<T extends CommonMinecart<?>> extends Entity
             if (times.next().decrementAndGet() <= 0)
                 times.remove();
         }
-        if (this.collisionEnterTimer > 0) {
-            this.collisionEnterTimer--;
-        }
-
         // Prepare
         entity.vel.fixNaN();
         entity.last.set(entity.loc);

@@ -7,7 +7,7 @@ plugins {
 val buildNumber = System.getenv("BUILD_NUMBER") ?: "NO-CI"
 
 group = "com.bergerkiller.bukkit"
-version = "2.0.1-SNAPSHOT"
+version = "2.0.6-SNAPSHOT"
 
 repositories {
     mavenLocal {
@@ -52,6 +52,7 @@ dependencies {
     compileOnly(libs.worldedit.bukkit)
 
     // Test dependencies
+    testImplementation(libs.geantyref)
     testImplementation(libs.junit)
     testImplementation(libs.spigot)
     testImplementation(libs.bkcommonlib)

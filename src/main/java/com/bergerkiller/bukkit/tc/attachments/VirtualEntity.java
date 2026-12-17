@@ -1,6 +1,7 @@
 package com.bergerkiller.bukkit.tc.attachments;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
@@ -11,8 +12,11 @@ import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import com.bergerkiller.bukkit.common.utils.CommonUtil;
+import com.bergerkiller.generated.net.minecraft.network.protocol.game.ClientboundMoveEntityPacketHandle;
 import com.bergerkiller.generated.net.minecraft.network.protocol.game.ClientboundMoveMinecartPacketHandle;
 import com.bergerkiller.generated.net.minecraft.world.entity.EntityHandle;
+import com.bergerkiller.generated.net.minecraft.world.entity.LivingEntityHandle;
+import com.bergerkiller.generated.net.minecraft.world.entity.decoration.ArmorStandHandle;
 import com.bergerkiller.generated.net.minecraft.world.entity.vehicle.minecart.NewMinecartBehaviorHandle;
 import org.bukkit.ChatColor;
 import org.bukkit.entity.EntityType;
@@ -21,6 +25,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.util.Vector;
 
 import com.bergerkiller.bukkit.common.controller.EntityNetworkController;
+import com.bergerkiller.bukkit.common.internal.CommonBootstrap;
 import com.bergerkiller.bukkit.common.math.Matrix4x4;
 import com.bergerkiller.bukkit.common.math.Quaternion;
 import com.bergerkiller.bukkit.common.protocol.CommonPacket;
@@ -50,6 +55,8 @@ import com.bergerkiller.generated.net.minecraft.server.level.EntityTrackerEntryS
  * The entity can be spawned or destroyed for individual players.
  */
 public class VirtualEntity extends VirtualSpawnableObject {
+    private static final boolean SERVER_SUPPORTS_STEPPED_POSITION_SYNC = CommonBootstrap.evaluateMCVersion(">=", "26.3");
+
     /**
      * Add this offset to the sit butt offset and the position is exactly where the center of the head is.
      * This is where the player looks from.
@@ -93,8 +100,32 @@ public class VirtualEntity extends VirtualSpawnableObject {
     private int rotateCtr = 0;
     private SyncMode syncMode = SyncMode.NORMAL;
     private boolean minecartInterpolation = false;
+    private int steppedPositionSyncTicks = 0;
     private boolean useParentMetadata = false;
     private Vector yawPitchRoll = new Vector(0.0, 0.0, 0.0);
+
+    /**
+     * Creates a VirtualEntity especially geared towards moving another seated entity around.
+     * Acts as an invisible vehicle.
+     *
+     * @param manager AttachmentManager
+     * @return new VirtualEntity
+     */
+    public static VirtualEntity createMountVehicle(AttachmentManager manager) {
+        VirtualEntity entity = new VirtualEntity(manager);
+        // Configure as an invisible armor stand marker
+        entity.setEntityType(EntityType.ARMOR_STAND);
+        entity.setSyncMode(SyncMode.SEAT);
+
+        // Make invisible and non-interactive
+        entity.getMetaData().set(EntityHandle.DATA_FLAGS, (byte) (EntityHandle.DATA_FLAG_INVISIBLE));
+        entity.getMetaData().set(LivingEntityHandle.DATA_HEALTH, 10.0F);
+        entity.getMetaData().set(ArmorStandHandle.DATA_ARMORSTAND_FLAGS, (byte) (
+                ArmorStandHandle.DATA_FLAG_SET_MARKER |
+                        ArmorStandHandle.DATA_FLAG_NO_BASEPLATE |
+                        ArmorStandHandle.DATA_FLAG_IS_SMALL));
+        return entity;
+    }
 
     public VirtualEntity(AttachmentManager manager) {
         this(manager, EntityUtil.getUniqueEntityId(), UUID.randomUUID());
@@ -214,6 +245,24 @@ public class VirtualEntity extends VirtualSpawnableObject {
     @Override
     public void setUseMinecartInterpolation(boolean use) {
         this.minecartInterpolation = use;
+    }
+
+    /**
+     * Sets how many ticks to interpolation the movement on for the client. This only does anything for 26.3+ server and client
+     * versions.
+     *
+     * @param ticks Tick rate of interpolation (default 3 for armor stands, 5 for players)
+     */
+    public void setSteppedPositionSyncTicks(int ticks) {
+        this.steppedPositionSyncTicks = Math.max(ticks, 0);
+    }
+
+    public boolean isSteppedPositionSyncEnabled() {
+        return this.steppedPositionSyncTicks > 0;
+    }
+
+    public int getSteppedPositionSyncTicks() {
+        return this.steppedPositionSyncTicks;
     }
 
     public Vector getYawPitchRoll() {
@@ -452,12 +501,16 @@ public class VirtualEntity extends VirtualSpawnableObject {
 
         //System.out.println("SPAWN " + this.syncAbsX + "/" + this.syncAbsY + "/" + this.syncAbsZ + " ID=" + this.entityUUID);
 
+        boolean hasInitialMotion = motion.lengthSquared() > 0.001;
+
         // Position to spawn at
         Vector spawnPos = this.syncAbsPos.clone();
         if (byViewerPositionAdjustment != null) {
             byViewerPositionAdjustment.adjust(viewer, spawnPos);
         }
-        spawnPos.subtract(motion);
+        if (hasInitialMotion) {
+            spawnPos.subtract(motion);
+        }
 
         // Create a spawn packet appropriate for the type of entity being spawned
         if (isLivingEntity()) {
@@ -500,17 +553,40 @@ public class VirtualEntity extends VirtualSpawnableObject {
             viewer.send(ClientboundSetEntityDataPacketHandle.createNew(this.entityId, getUsedMeta(), true).toCommonPacket());
         }
 
+        // Encode the initial motion as a position change
+        // When supported by the viewer, use a 1-tick motion update
+        ClientboundMoveEntityPacketHandle.PositionChange initialMotionChange = null;
+        if (hasInitialMotion) {
+            if (viewer.supportsMultiStepMovement()) {
+                initialMotionChange = ClientboundMoveEntityPacketHandle.PositionChange.steppedBuilder()
+                        .addStep(motion.getX(), motion.getY(), motion.getZ(), 1);
+            } else {
+                initialMotionChange = ClientboundMoveEntityPacketHandle.PositionChange.encodeLinearChange(
+                        motion.getX(), motion.getY(), motion.getZ());
+            }
+        }
+
         if (this.syncMode == SyncMode.SEAT) {
-            PosRotHandle movePacket = PosRotHandle.createNew(
+            // In seat mode, need to synchronize yaw/pitch on spawn
+            if (initialMotionChange != null) {
+                viewer.send(PosRotHandle.createNew(
+                        this.entityId,
+                        initialMotionChange,
+                        this.syncYaw,
+                        this.syncPitch,
+                        false));
+            } else {
+                viewer.send(RotHandle.createNew(
+                        this.entityId,
+                        this.syncYaw,
+                        this.syncPitch,
+                        false));
+            }
+        } else if (initialMotionChange != null) {
+            viewer.send(PosHandle.createNew(
                     this.entityId,
-                    motion.getX(), motion.getY(), motion.getZ(),
-                    this.syncYaw,
-                    this.syncPitch,
-                    false);
-            viewer.send(movePacket);
-        } else if (motion.lengthSquared() > 0.001) {
-            CommonPacket movePacket = PacketType.OUT_ENTITY_MOVE.newInstance(this.entityId, motion.getX(), motion.getY(), motion.getZ(), false);
-            viewer.send(movePacket);
+                    initialMotionChange,
+                    false));
         }
 
         // Resend velocity if one is set
@@ -546,6 +622,13 @@ public class VirtualEntity extends VirtualSpawnableObject {
         this.syncYaw = this.liveYaw;
         this.syncPitch = this.livePitch;
         this.syncVel = this.liveVel;
+    }
+
+    private static boolean useSteppedPositionSync(AttachmentViewer viewer, int steppedPositionSyncTicks) {
+        return SERVER_SUPPORTS_STEPPED_POSITION_SYNC &&
+               steppedPositionSyncTicks > 0 &&
+               viewer != null &&
+               viewer.supportsMultiStepMovement();
     }
 
     @Override
@@ -624,15 +707,19 @@ public class VirtualEntity extends VirtualSpawnableObject {
                 for (AttachmentViewer viewer : getViewers()) {
                     MathUtil.setVector(pos, liveAbsPos);
                     byViewerPositionAdjustment.adjust(viewer, pos);
-                    viewer.send(ClientboundEntityPositionSyncPacketHandle.createNew(this.entityId,
-                             pos.getX(), pos.getY(), pos.getZ(),
-                             this.liveYaw, this.livePitch, false));
+                    viewer.send(new PositionSyncByViewer(
+                            this.entityId,
+                            pos.getX(), pos.getY(), pos.getZ(),
+                            this.liveYaw, this.livePitch, false,
+                            steppedPositionSyncTicks).createPacketFor(viewer));
                 }
             } else {
-                // Same packet for everyone
-                broadcast(ClientboundEntityPositionSyncPacketHandle.createNew(this.entityId,
-                         this.liveAbsPos.getX(), this.liveAbsPos.getY(), this.liveAbsPos.getZ(),
-                         this.liveYaw, this.livePitch, false));
+                PositionSyncByViewer positionByViewer = new PositionSyncByViewer(
+                        this.entityId,
+                        this.liveAbsPos.getX(), this.liveAbsPos.getY(), this.liveAbsPos.getZ(),
+                        this.liveYaw, this.livePitch, false,
+                        steppedPositionSyncTicks);
+                positionByViewer.broadcast(getViewers());
             }
 
             syncPositionSilent();
@@ -667,34 +754,32 @@ public class VirtualEntity extends VirtualSpawnableObject {
 
         // When trying to imitate the minecart's update rate, perform less delta movement than reality
         if (this.minecartInterpolation) {
-            final double FACTOR = 3.0 / 5.0;
-            dx *= FACTOR;
-            dy *= FACTOR;
-            dz *= FACTOR;
+            // Players already use a different interpolation model on the client that
+            // matches minecart movement timing better. Applying the generic 3/5 factor
+            // causes standing fake players to visibly lag behind.
+            final double factor = (this.entityType == EntityType.PLAYER) ? 1.0 : (3.0 / 5.0);
+            dx *= factor;
+            dy *= factor;
+            dz *= factor;
         }
 
         if (moved && rotated) {
             // Position and rotation changed
-            PosRotHandle packet = PosRotHandle.createNew(
-                    this.entityId,
-                    dx, dy, dz,
-                    this.liveYaw,
-                    this.livePitch,
-                    false);
-
-            this.syncYaw = packet.getYaw();
-            this.syncPitch = packet.getPitch();
-            MathUtil.addToVector(this.syncAbsPos, packet.getDeltaX(), packet.getDeltaY(), packet.getDeltaZ());
-            broadcast(packet);
+            MovePacketByViewer packetByViewer = new MovePacketByViewer(
+                    this.entityId, dx, dy, dz, this.liveYaw, this.livePitch, true, steppedPositionSyncTicks);
+            packetByViewer.broadcast(getViewers());
+            PosRotHandle usedPacket = packetByViewer.anyPosRotPacket();
+            ClientboundMoveEntityPacketHandle.PositionChange usedChange = packetByViewer.any();
+            this.syncYaw = usedPacket.getYaw();
+            this.syncPitch = usedPacket.getPitch();
+            MathUtil.addToVector(this.syncAbsPos, usedChange.getDeltaX(), usedChange.getDeltaY(), usedChange.getDeltaZ());
         } else if (moved) {
             // Only position changed
-            PosHandle packet = PosHandle.createNew(
-                    this.entityId,
-                    dx, dy, dz,
-                    false);
-
-            MathUtil.addToVector(this.syncAbsPos, packet.getDeltaX(), packet.getDeltaY(), packet.getDeltaZ());
-            broadcast(packet);
+            MovePacketByViewer packetByViewer = new MovePacketByViewer(
+                    this.entityId, dx, dy, dz, this.liveYaw, this.livePitch, false, steppedPositionSyncTicks);
+            packetByViewer.broadcast(getViewers());
+            ClientboundMoveEntityPacketHandle.PositionChange usedChange = packetByViewer.any();
+            MathUtil.addToVector(this.syncAbsPos, usedChange.getDeltaX(), usedChange.getDeltaY(), usedChange.getDeltaZ());
         } else if (rotated) {
             // Only rotation changed
             for (AttachmentViewer viewer : this.getViewers()) {
@@ -825,6 +910,163 @@ public class VirtualEntity extends VirtualSpawnableObject {
             return true;
         default:
             return false;
+        }
+    }
+
+    /**
+     * Handles creating the correct relative position update packet, depending on the viewer. This handles the 26.3+ only
+     * stepped update logic for custom interpolation tick rates.
+     */
+    private static final class PositionSyncByViewer {
+        private final int entityId;
+        private final double posX, posY, posZ;
+        private final float yaw, pitch;
+        private final boolean onGround;
+        private final int steppedPositionSyncTicks;
+        private ClientboundEntityPositionSyncPacketHandle.Position linear;
+        private ClientboundEntityPositionSyncPacketHandle.Position stepped;
+
+        public PositionSyncByViewer(
+                int entityId,
+                double posX,
+                double posY,
+                double posZ,
+                float yaw,
+                float pitch,
+                boolean onGround,
+                int steppedPositionSyncTicks
+        ) {
+            this.entityId = entityId;
+            this.posX = posX;
+            this.posY = posY;
+            this.posZ = posZ;
+            this.yaw = yaw;
+            this.pitch = pitch;
+            this.onGround = onGround;
+            this.steppedPositionSyncTicks = steppedPositionSyncTicks;
+        }
+
+        public ClientboundEntityPositionSyncPacketHandle.Position createFor(AttachmentViewer viewer) {
+            if (useSteppedPositionSync(viewer, steppedPositionSyncTicks)) {
+                if (stepped == null) {
+                    stepped = ClientboundEntityPositionSyncPacketHandle.Position.steppedBuilder()
+                            .addStep(posX, posY, posZ, steppedPositionSyncTicks);
+                }
+                return stepped;
+            } else {
+                if (linear == null) {
+                    linear = ClientboundEntityPositionSyncPacketHandle.Position.encodeLinear(posX, posY, posZ);
+                }
+                return linear;
+            }
+        }
+
+        public ClientboundEntityPositionSyncPacketHandle createPacketFor(AttachmentViewer viewer) {
+            return ClientboundEntityPositionSyncPacketHandle.createNew(entityId, createFor(viewer), yaw, pitch, onGround);
+        }
+
+        public void broadcast(Collection<AttachmentViewer> viewers) {
+            if (SERVER_SUPPORTS_STEPPED_POSITION_SYNC && steppedPositionSyncTicks > 0) {
+                for (AttachmentViewer viewer : viewers) {
+                    viewer.send(createPacketFor(viewer));
+                }
+            } else {
+                ClientboundEntityPositionSyncPacketHandle packet = ClientboundEntityPositionSyncPacketHandle.createNew(
+                        entityId,
+                        ClientboundEntityPositionSyncPacketHandle.Position.encodeLinear(posX, posY, posZ),
+                        yaw,
+                        pitch,
+                        onGround
+                );
+                for (AttachmentViewer viewer : viewers) {
+                    viewer.send(packet);
+                }
+            }
+        }
+    }
+
+    /**
+     * Handles creating the correct relative movement update packet, depending on the viewer. This handles the 26.3+ only
+     * stepped update logic for custom interpolation tick rates.
+     */
+    private static final class MovePacketByViewer {
+        private final int entityId;
+        private final double dx, dy, dz;
+        private final float yaw, pitch;
+        private final boolean includeRotation;
+        private final int steppedPositionSyncTicks;
+        private ClientboundMoveEntityPacketHandle.PositionChange linear;
+        private ClientboundMoveEntityPacketHandle.PositionChange stepped;
+        private PacketHandle linearPacket;
+        private PacketHandle steppedPacket;
+
+        public MovePacketByViewer(
+                int entityId,
+                double dx,
+                double dy,
+                double dz,
+                float yaw,
+                float pitch,
+                boolean includeRotation,
+                int steppedPositionSyncTicks
+        ) {
+            this.entityId = entityId;
+            this.dx = dx;
+            this.dy = dy;
+            this.dz = dz;
+            this.yaw = yaw;
+            this.pitch = pitch;
+            this.includeRotation = includeRotation;
+            this.steppedPositionSyncTicks = steppedPositionSyncTicks;
+        }
+
+        public PacketHandle createFor(AttachmentViewer viewer) {
+            if (useSteppedPositionSync(viewer, steppedPositionSyncTicks)) {
+                if (steppedPacket == null) {
+                    stepped = ClientboundMoveEntityPacketHandle.PositionChange.steppedBuilder()
+                            .addStep(dx, dy, dz, steppedPositionSyncTicks);
+                    steppedPacket = createPacket(stepped);
+                }
+                return steppedPacket;
+            } else {
+                if (linearPacket == null) {
+                    linear = ClientboundMoveEntityPacketHandle.PositionChange.encodeLinearChange(dx, dy, dz);
+                    linearPacket = createPacket(linear);
+                }
+                return linearPacket;
+            }
+        }
+
+        private PacketHandle createPacket(ClientboundMoveEntityPacketHandle.PositionChange change) {
+            if (includeRotation) {
+                return PosRotHandle.createNew(entityId, change, yaw, pitch, false);
+            } else {
+                return PosHandle.createNew(entityId, change, false);
+            }
+        }
+
+        public PosRotHandle anyPosRotPacket() {
+            return (PosRotHandle) ((linearPacket != null) ? linearPacket : steppedPacket);
+        }
+
+        public ClientboundMoveEntityPacketHandle.PositionChange any() {
+            return (linear != null) ? linear : stepped;
+        }
+
+        public void broadcast(Collection<AttachmentViewer> viewers) {
+            if (SERVER_SUPPORTS_STEPPED_POSITION_SYNC && steppedPositionSyncTicks > 0) {
+                for (AttachmentViewer viewer : viewers) {
+                    viewer.send(createFor(viewer));
+                }
+            } else {
+                if (linearPacket == null) {
+                    linear = ClientboundMoveEntityPacketHandle.PositionChange.encodeLinearChange(dx, dy, dz);
+                    linearPacket = createPacket(linear);
+                }
+                for (AttachmentViewer viewer : viewers) {
+                    viewer.send(linearPacket);
+                }
+            }
         }
     }
 

@@ -1,6 +1,9 @@
 package com.bergerkiller.bukkit.tc.attachments.ui.menus;
 
 import com.bergerkiller.bukkit.common.map.widgets.*;
+import com.bergerkiller.bukkit.common.events.map.MapKeyEvent;
+import com.bergerkiller.bukkit.common.map.MapPlayerInput;
+import com.bergerkiller.bukkit.common.map.util.MapWidgetNavigator;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -12,6 +15,7 @@ import org.bukkit.inventory.ItemStack;
 import com.bergerkiller.bukkit.common.config.ConfigurationNode;
 import com.bergerkiller.bukkit.common.map.MapColorPalette;
 import com.bergerkiller.bukkit.common.map.MapEventPropagation;
+import com.bergerkiller.bukkit.common.wrappers.BlockData;
 import com.bergerkiller.bukkit.tc.TrainCarts;
 import com.bergerkiller.bukkit.tc.attachments.api.AttachmentType;
 import com.bergerkiller.bukkit.tc.attachments.api.AttachmentTypeRegistry;
@@ -19,8 +23,10 @@ import com.bergerkiller.bukkit.tc.attachments.ui.ItemDropTarget;
 import com.bergerkiller.bukkit.tc.attachments.ui.MapWidgetAttachmentNode;
 import com.bergerkiller.bukkit.tc.attachments.ui.MapWidgetMenu;
 import com.bergerkiller.bukkit.tc.attachments.ui.MapWidgetSelectionBox;
+import com.bergerkiller.bukkit.tc.attachments.ui.BlockDataDropTarget;
+import com.bergerkiller.bukkit.tc.attachments.ui.menus.general.TypeSelectionDialog;
 
-public class AppearanceMenu extends MapWidgetMenu implements ItemDropTarget {
+public class AppearanceMenu extends MapWidgetMenu implements ItemDropTarget, BlockDataDropTarget {
     private final MapWidgetTabView tabView = new MapWidgetTabView();
     private AttachmentTypeRegistry typeRegistry;
     private List<TypePage> pages;
@@ -59,6 +65,46 @@ public class AppearanceMenu extends MapWidgetMenu implements ItemDropTarget {
 
         // This widget is always visible: type selector
         MapWidgetSelectionBox typeSelectionBox = this.addWidget(new MapWidgetSelectionBox() {
+            @Override
+            public void onKeyPressed(MapKeyEvent event) {
+                if (event.getKey() == MapPlayerInput.Key.ENTER) {
+                    List<AttachmentType> listedTypes = new ArrayList<>(pages.size());
+                    for (TypePage page : pages) {
+                        listedTypes.add(page.type);
+                    }
+
+                    AppearanceMenu.this.addWidget(new TypeSelectionDialog(
+                            5, 12, AppearanceMenu.this.getWidth() - 10, AppearanceMenu.this.getHeight() - 17,
+                            getAttachment().getConfig(),
+                            listedTypes,
+                            this.getSelectedIndex(),
+                            this::setSelectedIndex));
+                    return;
+                } else if (event.getKey() == MapPlayerInput.Key.DOWN) {
+                    List<MapWidget> focusableWidgets = MapWidgetNavigator.getFocusableWidgets(AppearanceMenu.this);
+                    List<MapWidget> primaryFocusWidgets = new ArrayList<MapWidget>(focusableWidgets.size());
+                    for (MapWidget widget : focusableWidgets) {
+                        if (widget != this &&
+                            widget instanceof PrimaryFocus &&
+                            widget.isVisibleAndDisplayed() &&
+                            widget.isEnabled() &&
+                            widget.getAbsoluteY() > this.getAbsoluteY())
+                        {
+                            primaryFocusWidgets.add(widget);
+                        }
+                    }
+                    if (!primaryFocusWidgets.isEmpty()) {
+                        MapWidget nextFocus = MapWidgetNavigator.getNextWidget(primaryFocusWidgets, this, event.getKey());
+                        if (nextFocus != null && nextFocus != this) {
+                            nextFocus.focus();
+                            return;
+                        }
+                    }
+                }
+
+                super.onKeyPressed(event);
+            }
+
             @Override
             public void onSelectedItemChanged() {
                 int index = this.getSelectedIndex();
@@ -131,7 +177,21 @@ public class AppearanceMenu extends MapWidgetMenu implements ItemDropTarget {
     @Override
     public boolean acceptItem(ItemStack item) {
         for (MapWidget widget : this.tabView.getSelectedTab().getWidgets()) {
-            if (widget instanceof ItemDropTarget && ((ItemDropTarget) widget).acceptItem(item)) {
+            if (widget instanceof ItemDropTarget &&
+                ((ItemDropTarget) widget).acceptItem(item))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    @Override
+    public boolean acceptBlockData(BlockData blockData) {
+        for (MapWidget widget : this.tabView.getSelectedTab().getWidgets()) {
+            if (widget instanceof BlockDataDropTarget &&
+                ((BlockDataDropTarget) widget).acceptBlockData(blockData))
+            {
                 return true;
             }
         }
@@ -157,4 +217,11 @@ public class AppearanceMenu extends MapWidgetMenu implements ItemDropTarget {
             this.appearanceCreated = false;
         }
     }
+
+    /**
+     * Marker interface that can be added to the widgets displayed on the main appearance tab of an attachment type.
+     * When the user presses DOWN (S) from the type selector, it will prioritize widgets that have this interface
+     * set. This helps in case the normal position-based logic selects a widget that is less ideal.
+     */
+    public interface PrimaryFocus {}
 }

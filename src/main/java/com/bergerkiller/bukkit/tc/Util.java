@@ -96,8 +96,47 @@ import com.bergerkiller.generated.net.minecraft.world.phys.AABBHandle;
 public class Util {
     public static final MaterialTypeProperty ISVERTRAIL = new MaterialTypeProperty(Material.LADDER);
     public static final MaterialTypeProperty ISTCRAIL = new MaterialTypeProperty(ISVERTRAIL, MaterialUtil.ISRAILS, MaterialUtil.ISPRESSUREPLATE);
+    public static final BlockDataMovementProperties BLOCK_DATA_MOVEMENT_PROPERTIES = Common.hasCapability("BlockData:JumpAndSpeedFactor")
+            ? new BlockDataMovementProperties() {
+                @Override
+                public float getFriction(BlockData blockData) {
+                    return blockData.getFriction();
+                }
+
+                @Override
+                public float getSpeedFactor(BlockData blockData) {
+                    return blockData.getSpeedFactor();
+                }
+
+                @Override
+                public float getJumpFactor(BlockData blockData) {
+                    return blockData.getJumpFactor();
+                }
+            }
+            : new BlockDataMovementProperties() {
+                @Override
+                public float getFriction(BlockData blockData) {
+                    return 0.6F;
+                }
+
+                @Override
+                public float getSpeedFactor(BlockData blockData) {
+                    return 1.0F;
+                }
+
+                @Override
+                public float getJumpFactor(BlockData blockData) {
+                    return 1.0F;
+                }
+            };
     private static final String SEPARATOR_REGEX = "[|/\\\\]";
     private static List<Block> blockbuff = new ArrayList<>();
+
+    public interface BlockDataMovementProperties {
+        float getFriction(BlockData blockData);
+        float getSpeedFactor(BlockData blockData);
+        float getJumpFactor(BlockData blockData);
+    }
 
     // Number format used by stringifyNumberBoxValue
     private static final NumberFormat numberBox_NumberFormat = createNumberFormat(1, 4);
@@ -156,6 +195,35 @@ public class Util {
      */
     public static BlockFace getVerticalFace(boolean up) {
         return up ? BlockFace.UP : BlockFace.DOWN;
+    }
+
+    /**
+     * Checks whether two axis-aligned bounding boxes overlap in all 3 axes.
+     *
+     * @param a First bounds
+     * @param b Second bounds
+     * @return True if the bounds overlap
+     */
+    public static boolean intersects(AABBHandle a, AABBHandle b) {
+        return a.getMinX() < b.getMaxX() && a.getMaxX() > b.getMinX()
+                && a.getMinY() < b.getMaxY() && a.getMaxY() > b.getMinY()
+                && a.getMinZ() < b.getMaxZ() && a.getMaxZ() > b.getMinZ();
+    }
+
+    /**
+     * Checks whether two axis-aligned bounding boxes are exactly equal.
+     *
+     * @param a First bounds
+     * @param b Second bounds
+     * @return True if all min and max coordinates are equal
+     */
+    public static boolean sameAABB(AABBHandle a, AABBHandle b) {
+        return a.getMinX() == b.getMinX()
+                && a.getMinY() == b.getMinY()
+                && a.getMinZ() == b.getMinZ()
+                && a.getMaxX() == b.getMaxX()
+                && a.getMaxY() == b.getMaxY()
+                && a.getMaxZ() == b.getMaxZ();
     }
 
     /**
@@ -1687,6 +1755,30 @@ public class Util {
     }
 
     /**
+     * Uses {@link #getConfigOptional(ConfigurationNode, String, Class)} for a String-encoded block data,
+     * and deserializes it into BlockData. If no value is present, or the value is invalid, returns empty.
+     *
+     * @param config Configuration to read from
+     * @param key Key to read from
+     * @return read BlockData as an optional, or {@link Optional#empty()}
+     */
+    public static Optional<BlockData> getConfigBlockDataOptional(ConfigurationNode config, String key) {
+        return getConfigOptional(config, key, String.class).map(BlockData::fromString);
+    }
+
+    /**
+     * Uses {@link #setConfigOptional(ConfigurationNode, String, Optional)} to encode a block data value
+     * and write it to the configuration, if present.
+     *
+     * @param config Configuration to update
+     * @param key Key to update
+     * @param blockData New block data value to set, empty to remove it
+     */
+    public static void setConfigBlockDataOptional(ConfigurationNode config, String key, Optional<BlockData> blockData) {
+        setConfigOptional(config, key, blockData.map(BlockData::serializeToString));
+    }
+
+    /**
      * Gets the BlockData of the block that experienced physics, part of a block
      * physics event. On later versions this BlockData is stored in the event itself,
      * avoiding an expensive lookup. Otherwise, the block data is looked up of the block.
@@ -1812,16 +1904,70 @@ public class Util {
     }
 
     /**
-     * Filters all elements of a List. This method relies on the input list being
-     * unmodifiable itself.
+     * Creates a new List containing only the values that pass the filter. If all values pass the filter, the input list is returned unchanged.
+     * If none match, returns an unmodifiable empty list.
      *
-     * @param list Input List
-     * @param filter Filter Predicate
-     * @return Unmodifiable List filtered by the input filter
-     * @param <T> List Type
+     * @param values Input values
+     * @param filter Filter predicate
+     * @return List only containing values that pass the filter predicate
+     * @param <T> List value type
      */
-    public static <T> List<T> filterList(List<T> list, Predicate<T> filter) {
-        return filterAndMapList(list, filter, null);
+    public static <T> List<T> filterList(List<T> values, Predicate<? super T> filter) {
+        Iterator<T> iter = values.iterator();
+        if (!iter.hasNext()) {
+            return Collections.emptyList();
+        }
+
+        // Test if the first element passes the filter. If so, it's possible all values pass.
+        // Count how many values from the beginning pass the filter. If it's all of them, return
+        // the values list unchanged. If not, create a sub-list omitting the elements that don't match.
+        if (filter.test(iter.next())) {
+            int numPassingFromStart = 1;
+            while (true) {
+                if (!iter.hasNext()) {
+                    return values; // All values pass the filter
+                } else if (filter.test(iter.next())) {
+                    numPassingFromStart++;
+                } else {
+                    break;
+                }
+            }
+
+            // Need to create a sub-list
+            List<T> result = new ArrayList<>(values.size() - 1);
+            result.addAll(values.subList(0, numPassingFromStart));
+            while (iter.hasNext()) {
+                T value = iter.next();
+                if (filter.test(value)) {
+                    result.add(value);
+                }
+            }
+            return result;
+        }
+
+        // Test if none of the elements pass the filter. If so, none pass, and we return an empty list.
+        int numFailingFromStart = 1;
+        T firstPassingValue;
+        while (true) {
+            if (!iter.hasNext()) {
+                return Collections.emptyList(); // None of the values pass the filter
+            } else if (!filter.test(firstPassingValue = iter.next())) {
+                numFailingFromStart++;
+            } else {
+                break;
+            }
+        }
+
+        // Need to create a sub-list
+        List<T> result = new ArrayList<>(values.size() - numFailingFromStart);
+        result.add(firstPassingValue);
+        while (iter.hasNext()) {
+            T value = iter.next();
+            if (filter.test(value)) {
+                result.add(value);
+            }
+        }
+        return result;
     }
 
     /**
@@ -2065,6 +2211,32 @@ public class Util {
         ServerGamePacketListenerImplHandle connection = ServerGamePacketListenerImplHandle.forPlayer(player);
         if (connection != null) {
             connection.resetAwaitTeleport();
+        }
+    }
+
+    /**
+     * Compares chunk coordinates relative to a center. Sorts 0,0 to the start and further chunks to the back.
+     * This is used to pre-sort the chunks to load of a chunk area, as used by the train spawn sign.
+     *
+     * @param c1_dx Chunk 1 X-coordinate relative to center
+     * @param c1_dz Chunk 1 Z-coordinate relative to center
+     * @param c2_dx Chunk 2 X-coordinate relative to center
+     * @param c2_dz Chunk 2 Z-coordinate relative to center
+     * @return -1, 0 or 1
+     */
+    public static int compareChunkRelativePositions(int c1_dx, int c1_dz, int c2_dx, int c2_dz) {
+        // Compare squared distance first
+        int distSqComp = Integer.compare(c1_dx * c1_dx + c1_dz * c1_dz, c2_dx * c2_dx + c2_dz * c2_dz);
+        if (distSqComp != 0) {
+            return distSqComp;
+        }
+
+        // Same distance. Compare the X coordinate first, then Z coordinate
+        int xComp = Integer.compare(c1_dx, c2_dx);
+        if (xComp != 0) {
+            return xComp;
+        } else {
+            return Integer.compare(c1_dz, c2_dz);
         }
     }
 

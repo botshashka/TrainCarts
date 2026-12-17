@@ -32,13 +32,23 @@ public final class CollisionOptions {
      * {@link CollisionMode#CANCEL}. When this configuration is used,
      * trains will go through everything, not doing any collision hit detection.
      */
-    public static final CollisionOptions CANCEL = new CollisionOptions(
-            NO_MOB_MODES, /* Mob modes */
-            CollisionMode.CANCEL, /* Players */
-            CollisionMode.CANCEL, /* Misc */
-            CollisionMode.CANCEL, /* Trains */
-            CollisionMode.CANCEL /* Blocks */
-    );
+    public static final CollisionOptions CANCEL = all(CollisionMode.CANCEL);
+
+    /**
+     * Creates a new collision configuration with all modes set to the same value (like CANCEL)
+     *
+     * @param mode Collision mode to use for all entity types and blocks
+     * @return New CollisionOptions
+     */
+    public static CollisionOptions all(CollisionMode mode) {
+        return new CollisionOptions(
+                NO_MOB_MODES, /* Mob modes */
+                mode, /* Players */
+                mode, /* Misc */
+                mode, /* Trains */
+                mode /* Blocks */
+        );
+    }
 
     private final EnumMap<CollisionMobCategory, CollisionMode> mobModes;
     private final CollisionMode playerMode;
@@ -53,6 +63,18 @@ public final class CollisionOptions {
             CollisionMode trainMode,
             CollisionMode blockMode
     ) {
+        if (playerMode == null) {
+            throw new IllegalArgumentException("playerMode cannot be null");
+        }
+        if (miscMode == null) {
+            throw new IllegalArgumentException("miscMode cannot be null");
+        }
+        if (trainMode == null) {
+            throw new IllegalArgumentException("trainMode cannot be null");
+        }
+        if (blockMode == null) {
+            throw new IllegalArgumentException("blockMode cannot be null");
+        }
         this.mobModes = mobModes;
         this.playerMode = playerMode;
         this.miscMode = miscMode;
@@ -74,7 +96,7 @@ public final class CollisionOptions {
      * If none is defined, returns null.
      * 
      * @param category Mob category
-     * @return collision mode for this mob category
+     * @return collision mode for this mob category, or null if none is defined
      */
     public CollisionMode mobMode(CollisionMobCategory category) {
         return this.mobModes.get(category);
@@ -87,7 +109,7 @@ public final class CollisionOptions {
      * returned.
      * 
      * @param entity The entity to find the collision mode for
-     * @return Collision mode
+     * @return Collision mode, not null
      */
     public CollisionMode forEntity(Entity entity) {
         if (entity instanceof Player) {
@@ -139,10 +161,24 @@ public final class CollisionOptions {
     }
 
     /**
+     * Gets whether with these {@link #blockMode()} options, block collision for the
+     * cart is detected at all. If false, then the vehicle will not be interacting
+     * with the blocks around.
+     *
+     * @return True if block collision for the cart is enabled
+     */
+    public boolean isBlockCollisionEnabled() {
+        return this.blockMode == CollisionMode.DEFAULT;
+    }
+
+    /**
      * Checks whether collision with entities has any effect.
      * If collision with players, trains, mobs and other miscellaneous
      * entities is all set to {@link CollisionMode#CANCEL}, then
-     * this method will return false. Otherwise, it will return true.
+     * this method will return false. Otherwise, it will return true.<br>
+     * <br>
+     * When false, it allows TrainCarts to turn off collision checking with entities entirely,
+     * helping server performance.
      * 
      * @return True if collisions with entities are possible
      */
@@ -165,12 +201,29 @@ public final class CollisionOptions {
         return false;
     }
 
+    /**
+     * Sets whether entity collision is enabled or not for all entity types at once.
+     * Use this with {@link CollisionMode#CANCEL} to turn of all collisions with entities,
+     * making {@link #collidesWithEntities()} return false.
+     *
+     * @param mode Collision Mode
+     * @return new collision options with the new entity collision mode
+     */
+    public CollisionOptions cloneAndSetCollidesWithEntities(CollisionMode mode) {
+        return new CollisionOptions(NO_MOB_MODES,
+                mode,
+                mode,
+                mode,
+                this.blockMode);
+    }
+
     public CollisionOptions cloneAndSetPlayerMode(CollisionMode mode) {
         // Check unchanged
         if (this.playerMode == mode) {
             return this;
         }
 
+        // Note: no null allowed
         return new CollisionOptions(this.mobModes,
                                    mode,
                                    this.miscMode,
@@ -184,6 +237,7 @@ public final class CollisionOptions {
             return this;
         }
 
+        // Note: no null allowed
         return new CollisionOptions(this.mobModes,
                                    this.playerMode,
                                    mode,
@@ -197,6 +251,7 @@ public final class CollisionOptions {
             return this;
         }
 
+        // Note: no null allowed
         return new CollisionOptions(this.mobModes,
                                    this.playerMode,
                                    this.miscMode,
@@ -210,6 +265,7 @@ public final class CollisionOptions {
             return this;
         }
 
+        // Note: no null allowed
         return new CollisionOptions(this.mobModes,
                                    this.playerMode,
                                    this.miscMode,
@@ -384,6 +440,9 @@ public final class CollisionOptions {
          * @return this builder
          */
         public Builder setPlayerMode(CollisionMode mode) {
+            if (mode == null) {
+                throw new IllegalArgumentException("Collision mode for players cannot be null");
+            }
             this.playerMode = mode;
             return this;
         }
@@ -397,6 +456,9 @@ public final class CollisionOptions {
          * @return this builder
          */
         public Builder setMiscMode(CollisionMode mode) {
+            if (mode == null) {
+                throw new IllegalArgumentException("Collision mode for misc cannot be null");
+            }
             this.miscMode = mode;
             return this;
         }
@@ -408,6 +470,9 @@ public final class CollisionOptions {
          * @return this builder
          */
         public Builder setTrainMode(CollisionMode mode) {
+            if (mode == null) {
+                throw new IllegalArgumentException("Collision mode for trains cannot be null");
+            }
             this.trainMode = mode;
             return this;
         }
@@ -419,6 +484,9 @@ public final class CollisionOptions {
          * @return this builder
          */
         public Builder setBlockMode(CollisionMode mode) {
+            if (mode == null) {
+                throw new IllegalArgumentException("Collision mode for blocks cannot be null");
+            }
             this.blockMode = mode;
             return this;
         }

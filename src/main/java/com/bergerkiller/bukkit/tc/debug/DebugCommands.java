@@ -12,19 +12,24 @@ import com.bergerkiller.bukkit.common.utils.MaterialUtil;
 import com.bergerkiller.bukkit.common.utils.PacketUtil;
 import com.bergerkiller.bukkit.common.wrappers.ItemDisplayMode;
 import com.bergerkiller.bukkit.common.wrappers.RelativeFlags;
+import com.bergerkiller.bukkit.tc.Util;
 import com.bergerkiller.bukkit.tc.attachments.VirtualDisplayItemEntity;
 import com.bergerkiller.bukkit.tc.attachments.api.AttachmentViewer;
 import com.bergerkiller.bukkit.tc.attachments.particle.VirtualBoundingBox;
+import com.bergerkiller.bukkit.tc.attachments.surface.CollisionSurface;
+import com.bergerkiller.bukkit.tc.attachments.surface.OBBSurfaceTransition;
 import com.bergerkiller.bukkit.tc.commands.annotations.CommandTargetTrain;
 import com.bergerkiller.bukkit.tc.controller.MinecartGroup;
 import com.bergerkiller.bukkit.tc.controller.MinecartGroupStore;
 import com.bergerkiller.bukkit.tc.controller.components.RailPiece;
 import com.bergerkiller.bukkit.tc.controller.components.RailState;
+import com.bergerkiller.bukkit.tc.controller.player.pmc.PlayerMovementController;
 import com.bergerkiller.bukkit.tc.pathfinding.PathNode;
 import com.bergerkiller.generated.net.minecraft.network.protocol.game.ClientboundPlayerPositionPacketHandle;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
 import org.bukkit.Chunk;
+import org.bukkit.Color;
 import org.bukkit.Location;
 import org.bukkit.World;
 import org.bukkit.command.CommandSender;
@@ -63,6 +68,32 @@ import org.incendo.cloud.annotations.Flag;
  * others update an item like a debug stick.
  */
 public class DebugCommands {
+
+    @CommandRequiresPermission(Permission.DEBUG_COMMAND_DEBUG)
+    @Command("train debug surface capture")
+    @CommandDescription("Shows the unit-test code to reproduce a surface the player is looking at")
+    private void commandDebugCaptureSurface(
+            final TrainCarts trainCarts,
+            final Player player
+    ) {
+        AttachmentViewer viewer = trainCarts.getAttachmentViewer(player);
+        CollisionSurface surface = viewer.debugFindCollisionSurface();
+        OrientedBoundingBox shape = surface.getShape();
+        if (shape == null) {
+            player.sendMessage(ChatColor.RED + "Not looking at any surface");
+            return;
+        }
+
+        OBBSurfaceTransition<?> transition = new OBBSurfaceTransition<String>(shape, shape);
+        StringBuilder str = new StringBuilder("Surface details that ").append(player.getName()).append(" is looking at:\n    ");
+        transition.printDebugCreate(str, "    ");
+        trainCarts.getLogger().info(str.toString());
+        player.sendMessage(ChatColor.YELLOW + "Surface details have been logged to console");
+
+        shape.getVertices().forEach(v -> {
+            Util.spawnDustParticle(v.toLocation(player.getWorld()), Color.RED);
+        });
+    }
 
     @CommandRequiresPermission(Permission.DEBUG_COMMAND_DEBUG)
     @Command("train debug event vehicle_enter [enabled]")
@@ -394,7 +425,8 @@ public class DebugCommands {
     private void commandTestFlight(
             final Player player,
             final TrainCarts plugin,
-            final @Flag("stop_on_collide") boolean stopOnBlockCollision
+            final @Flag("stop_on_collide") boolean stopOnBlockCollision,
+            final @Flag("free_look") boolean freeLook
     ) {
         new Task(plugin) {
             Quaternion rotation = new Quaternion();
@@ -422,7 +454,7 @@ public class DebugCommands {
                     return;
                 }
 
-                if (player.isSneaking()) {
+                if (player.isSneaking() || player.getVehicle() != null) {
                     controller.stop();
                     stop();
                     return;
@@ -433,41 +465,68 @@ public class DebugCommands {
                     return;
                 }
 
-                if (!controller.update(loc.toVector(), stopOnBlockCollision)) {
-                    stop();
-                    return;
-                }
-
-                speed *= 0.9;
                 AttachmentViewer.Input input = controller.getInput();
-                if (input.hasWalkInput() || input.jumping() || input.sneaking()) {
-                    lastMotion = new Vector();
-                    speed += 0.2;
-                } else if (speed < 0.01) {
-                    speed = 0.0;
-                }
+                if (freeLook) {
+                    if (!controller.update(
+                            loc.toVector(),
+                            AttachmentViewer.MovementController.OrientationMode.ABSOLUTE,
+                            rotation,
+                            stopOnBlockCollision ? PlayerMovementController.BlockCollisionEvent::stopSimulation : null
+                    )) {
+                        stop();
+                        return;
+                    }
 
-                Quaternion q = Quaternion.fromLookDirection(player.getEyeLocation().getDirection(), new Vector(0, 1, 0));
-                if (input.jumping()) {
-                    lastMotion.add(q.upVector());
-                }
-                if (input.forwards()) {
-                    lastMotion.add(q.forwardVector());
-                } else if (input.backwards()) {
-                    lastMotion.add(q.forwardVector().multiply(-1.0));
-                }
-                if (input.left()) {
-                    lastMotion.add(q.rightVector());
-                } else if (input.right()) {
-                    lastMotion.add(q.rightVector().multiply(-1.0));
-                }
+                    double turn = 4.0;
+                    if (input.left()) {
+                        rotation.rotateY(turn);
+                    } else if (input.right()) {
+                        rotation.rotateY(-turn);
+                    }
+                    if (input.forwards()) {
+                        rotation.rotateX(-turn);
+                    } else if (input.backwards()) {
+                        rotation.rotateX(turn);
+                    }
+                } else {
+                    if (!controller.update(
+                            loc.toVector(),
+                            stopOnBlockCollision ? PlayerMovementController.BlockCollisionEvent::stopSimulation : null
+                    )) {
+                        stop();
+                        return;
+                    }
 
-                double fixedSpeed = speed;
-                if (input.sprinting()) {
-                    fixedSpeed *= 2.0;
-                }
+                    speed *= 0.9;
+                    if (input.hasWalkInput() || input.jumping() || input.sneaking()) {
+                        lastMotion = new Vector();
+                        speed += 0.2;
+                    } else if (speed < 0.01) {
+                        speed = 0.0;
+                    }
 
-                loc.add(lastMotion.clone().multiply(fixedSpeed));
+                    Quaternion q = Quaternion.fromLookDirection(player.getEyeLocation().getDirection(), new Vector(0, 1, 0));
+                    if (input.jumping()) {
+                        lastMotion.add(q.upVector());
+                    }
+                    if (input.forwards()) {
+                        lastMotion.add(q.forwardVector());
+                    } else if (input.backwards()) {
+                        lastMotion.add(q.forwardVector().multiply(-1.0));
+                    }
+                    if (input.left()) {
+                        lastMotion.add(q.rightVector());
+                    } else if (input.right()) {
+                        lastMotion.add(q.rightVector().multiply(-1.0));
+                    }
+
+                    double fixedSpeed = speed;
+                    if (input.sprinting()) {
+                        fixedSpeed *= 2.0;
+                    }
+
+                    loc.add(lastMotion.clone().multiply(fixedSpeed));
+                }
             }
         }.start(5, 1);
         player.sendMessage("Started");
@@ -501,6 +560,11 @@ public class DebugCommands {
                     return;
                 }
 
+                if (player.getVehicle() != null) {
+                    controller.stop();
+                    stop();
+                    return;
+                }
                 if (player.isSneaking()) {
                     player.teleport(center.toLocation(player.getWorld()));
                     controller.stop();

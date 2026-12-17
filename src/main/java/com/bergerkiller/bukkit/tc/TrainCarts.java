@@ -51,6 +51,7 @@ import com.bergerkiller.bukkit.tc.controller.global.TrainUpdateController;
 import com.bergerkiller.bukkit.tc.controller.player.TrainCartsAttachmentViewerMap;
 import com.bergerkiller.bukkit.tc.controller.player.network.PlayerClientSynchronizer;
 import com.bergerkiller.bukkit.tc.controller.player.network.PlayerPacketListener;
+import com.bergerkiller.bukkit.tc.controller.player.interaction.TrainCartsPlayerInteractionHandler;
 import com.bergerkiller.bukkit.tc.detector.DetectorRegion;
 import com.bergerkiller.bukkit.tc.itemanimation.ItemAnimation;
 import com.bergerkiller.bukkit.tc.locator.TrainLocator;
@@ -119,9 +120,8 @@ public class TrainCarts extends PluginBase {
     private final List<ChunkPreloadTask> chunkPreloadTasks = new ArrayList<>();
     private TCPropertyRegistry propertyRegistry;
     private TCListener listener;
-    private TCPacketListener packetListener;
+    private final TrainCartsPlayerInteractionHandler playerInteractionListener = new TrainCartsPlayerInteractionHandler(this);
     private TCSuppressSeatTeleportPacketListener suppressSeatTeleportPacketListener;
-    private TCInteractionPacketListener interactionPacketListener;
     private FileConfiguration config;
     private final SpawnSignManager spawnSignManager = new SpawnSignManager(this);
     private SavedAttachmentModelStore savedAttachmentModels;
@@ -593,6 +593,17 @@ public class TrainCarts extends PluginBase {
     }
 
     /**
+     * Gets the main TrainCarts plugin player interaction listener. This listener listens to incoming packets
+     * from players and applies corrections to them. Also contains utility methods to initiate faked interactions
+     * as if players perform them.
+     *
+     * @return TrainCartsPlayerInteractionHandler
+     */
+    public TrainCartsPlayerInteractionHandler getPlayerInteractionListener() {
+        return playerInteractionListener;
+    }
+
+    /**
      * Gets the Economy manager
      *
      * @return
@@ -787,6 +798,12 @@ public class TrainCarts extends PluginBase {
         }
     }
 
+    protected void loadAndSaveItemParserConstantsToConfig(World world) {
+        if (TCConfig.loadItemParsersAndSaveConfig(world, config.getNode("itemShortcuts"))) {
+            config.save();
+        }
+    }
+
     public void loadConfig() {
         loadConfig(false);
     }
@@ -857,6 +874,10 @@ public class TrainCarts extends PluginBase {
 
     @Override
     public void enable() {
+        if (!Common.hasCapability("Common:MapDisplay:CustomItemType")) {
+            throw new RuntimeException("BKCommonLib is too old! Please update BKCommonLib!");
+        }
+
         // For good measure
         plugin = this;
 
@@ -964,6 +985,9 @@ public class TrainCarts extends PluginBase {
         // Cleans up unused cached rail types over time to avoid memory leaks
         cacheCleanupTask = new CacheCleanupTask(this).start(1, 1);
 
+        // Cleans up stale attachment viewers if quit/despawn events are missed
+        optionalComponents.enable(attachmentViewerMap);
+
         // Clean up the cache right now, so that all rails are recalculated
         RailLookup.forceRecalculation();
 
@@ -983,8 +1007,7 @@ public class TrainCarts extends PluginBase {
         });
 
         // Register listeners
-        this.register(packetListener = new TCPacketListener(this), TCPacketListener.LISTENED_TYPES);
-        this.register(interactionPacketListener = new TCInteractionPacketListener(packetListener), TCInteractionPacketListener.TYPES);
+        this.register(playerInteractionListener, TrainCartsPlayerInteractionHandler.LISTENED_TYPES);
         this.register(listener = new TCListener(this));
         this.register(new TCSeatChangeListener());
         this.register(new TrainChestListener(this));
@@ -1115,12 +1138,9 @@ public class TrainCarts extends PluginBase {
         }
 
         //Unregister listeners
-        this.unregister(packetListener);
-        this.unregister(interactionPacketListener);
+        this.unregister(playerInteractionListener);
         smoothCoastersAPI.unregister();
         listener = null;
-        packetListener = null;
-        interactionPacketListener = null;
         smoothCoastersAPI = null;
 
         //Stop pending tasks for fake player list clearing
@@ -1153,7 +1173,10 @@ public class TrainCarts extends PluginBase {
         // This makes sure that the default save function doesn't overwrite it
         // No need to do this when BKCommonLib handles the player takeable logic themselves, then
         // this is automatically done during clearControllers() / plugin shutdown.
-        if (!Common.hasCapability("Common:EntityController:isPlayerTakeable")) {
+        //
+        // Also do this when the server is shutting down. Otherwise when the server shuts down and saves,
+        // the isPlayerTakeable() isn't verified (because no controller is attached) and things break.
+        if (CommonUtil.isShuttingDown() || !Common.hasCapability("Common:EntityController:isPlayerTakeable")) {
             for (World world : WorldUtil.getWorlds()) {
                 for (Chunk chunk : WorldUtil.getChunks(world)) {
                     for (org.bukkit.entity.Entity entity : ChunkUtil.getEntities(chunk)) {
@@ -1356,7 +1379,6 @@ public class TrainCarts extends PluginBase {
     }
 
     private static class CacheCleanupTask extends Task {
-
         public CacheCleanupTask(JavaPlugin plugin) {
             super(plugin);
         }

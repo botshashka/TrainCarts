@@ -5,13 +5,13 @@ import java.util.function.Supplier;
 
 import org.bukkit.util.Vector;
 
-import com.bergerkiller.bukkit.common.controller.VehicleMountController;
 import com.bergerkiller.bukkit.common.math.Matrix4x4;
 import com.bergerkiller.bukkit.common.utils.MathUtil;
 import com.bergerkiller.bukkit.tc.Util;
 import com.bergerkiller.bukkit.tc.attachments.VirtualEntity;
 import com.bergerkiller.bukkit.tc.attachments.api.AttachmentViewer;
 import com.bergerkiller.bukkit.tc.attachments.control.seat.FirstPersonView.HeadRotation;
+import com.bergerkiller.generated.net.minecraft.network.protocol.game.ClientboundSetCameraPacketHandle;
 import com.bergerkiller.generated.net.minecraft.server.level.EntityTrackerEntryStateHandle;
 import com.bergerkiller.generated.net.minecraft.world.entity.EntityHandle;
 
@@ -19,12 +19,11 @@ import com.bergerkiller.generated.net.minecraft.world.entity.EntityHandle;
  * Two VirtualEntity instances which are swapped around to work around the
  * camera glitch at pitch 180. Only spawns to a single viewer.
  */
-class PitchSwappedEntity<E extends VirtualEntity> {
+public class PitchSwappedEntity<E extends VirtualEntity> {
     private static final float MIN_PITCH = EntityTrackerEntryStateHandle.getRotationFromProtocol(-128); // Closest to -180
     private static final float MAX_PITCH = EntityTrackerEntryStateHandle.getRotationFromProtocol(127); // Closest to 180
 
     private final AttachmentViewer viewer;
-    private final VehicleMountController vmc;
     private Consumer<E> beforeSwap = e -> {};
     private Runnable afterSwap = () -> {};
     /** The entity as it is currently displayed */
@@ -37,7 +36,6 @@ class PitchSwappedEntity<E extends VirtualEntity> {
 
     private PitchSwappedEntity(AttachmentViewer viewer, E entity, E entityAlt, E entityAltFlip) {
         this.viewer = viewer;
-        this.vmc = viewer.getVehicleMountController();
         this.entity = entity;
         this.entityAlt = entityAlt;
         this.entityAltFlip = entityAltFlip;
@@ -92,7 +90,8 @@ class PitchSwappedEntity<E extends VirtualEntity> {
     public void destroy() {
         if (spectating) {
             spectating = false;
-            vmc.stopSpectating(entity.getEntityId());
+            // Send camera packet to stop spectating by having the player spectate themselves
+            viewer.send(ClientboundSetCameraPacketHandle.createNew(viewer.getEntityId()));
         }
         entity.destroy(viewer);
         entityAlt.destroy(viewer);
@@ -100,12 +99,15 @@ class PitchSwappedEntity<E extends VirtualEntity> {
     }
 
     public void spectate() {
-        vmc.startSpectating(this.entity.getEntityId());
+        // Send camera packet through AttachmentViewer to ensure it's bundled with other packets
+        viewer.send(ClientboundSetCameraPacketHandle.createNew(this.entity.getEntityId()));
         spectating = true;
     }
 
     public void spectateFrom(int previousEntityId) {
-        vmc.swapSpectating(previousEntityId, this.entity.getEntityId());
+        // Send camera packet through AttachmentViewer instead of using vmc.swapSpectating
+        // This ensures the packet is bundled properly during the synchronization window
+        viewer.send(ClientboundSetCameraPacketHandle.createNew(this.entity.getEntityId()));
         spectating = true;
     }
 
@@ -129,7 +131,7 @@ class PitchSwappedEntity<E extends VirtualEntity> {
         if (Util.isProtocolRotationGlitched(entity.getSyncPitch(), headRot.pitch)) {
             // Spectate other entity
             if (spectating) {
-                vmc.swapSpectating(entity.getEntityId(), entityAlt.getEntityId());
+                viewer.send(ClientboundSetCameraPacketHandle.createNew(entityAlt.getEntityId()));
             }
 
             // Perform any needed logic first
@@ -156,7 +158,7 @@ class PitchSwappedEntity<E extends VirtualEntity> {
         } else if (isCameraFlipped(headRot, headRotFlipped)) {
             // Spectate other entity
             if (spectating) {
-                vmc.swapSpectating(entity.getEntityId(), entityAltFlip.getEntityId());
+                viewer.send(ClientboundSetCameraPacketHandle.createNew(entityAltFlip.getEntityId()));
             }
 
             // Perform any needed logic first
@@ -217,8 +219,7 @@ class PitchSwappedEntity<E extends VirtualEntity> {
         // then the player camera probably inverted suddenly.
         return MathUtil.getAngleDifference(entity.getLiveYaw(), newRot.yaw) > 90.0f &&
                 MathUtil.getAngleDifference(entity.getLivePitch(),
-                                            newRotFlipped.pitch) < MathUtil.getAngleDifference(entity.getLivePitch(),
-                                                                                               entity.getLiveYaw());
+                                            newRotFlipped.pitch) < MathUtil.getAngleDifference(entity.getLivePitch(), newRot.pitch);
     }
 
     public void syncPosition(boolean absolute) {

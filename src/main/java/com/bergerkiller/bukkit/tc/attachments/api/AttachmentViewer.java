@@ -9,6 +9,10 @@ import com.bergerkiller.bukkit.common.protocol.PacketType;
 import com.bergerkiller.bukkit.tc.TrainCarts;
 import com.bergerkiller.bukkit.tc.attachments.surface.StationaryCollisionElement;
 import com.bergerkiller.bukkit.tc.attachments.surface.CollisionSurface;
+import com.bergerkiller.bukkit.tc.controller.player.SpectatedFakePlayer;
+import com.bergerkiller.bukkit.tc.controller.player.SpectatedFakePlayerHead;
+import com.bergerkiller.bukkit.tc.controller.player.TrainCartsAttachmentViewer;
+import com.bergerkiller.bukkit.tc.controller.player.pmc.PlayerMovementController;
 import com.bergerkiller.bukkit.tc.controller.player.network.PlayerClientSynchronizer;
 import com.bergerkiller.bukkit.tc.controller.player.network.PlayerPacketListener;
 import com.bergerkiller.bukkit.common.math.Quaternion;
@@ -19,6 +23,7 @@ import com.bergerkiller.mountiplex.reflection.declarations.MethodDeclaration;
 import com.bergerkiller.mountiplex.reflection.util.FastMethod;
 import org.bukkit.Bukkit;
 import org.bukkit.ChatColor;
+import org.bukkit.Location;
 import org.bukkit.entity.Player;
 
 import com.bergerkiller.bukkit.common.controller.VehicleMountController;
@@ -224,6 +229,226 @@ public interface AttachmentViewer extends TrainCarts.Provider {
     }
 
     /**
+     * Creates a spectated fake player controller that can spawn a fake player,
+     * spectate it and synchronize movement.
+     *
+     * @return Spectated fake player controller
+     */
+    default SpectatedFakePlayer createSpectatedFakePlayer() {
+        return createSpectatedFakePlayer(null);
+    }
+
+    /**
+     * Creates a spectated fake player controller that can spawn a fake player,
+     * spectate it and synchronize movement.
+     *
+     * @param manager Optional attachment manager used for spawning virtual entities
+     * @return Spectated fake player controller
+     */
+    default SpectatedFakePlayer createSpectatedFakePlayer(AttachmentManager manager) {
+        final TrainCarts plugin = getTrainCarts();
+        if (plugin == null || !plugin.isEnabled() || !isConnected()) {
+            throw new IllegalStateException("Player is not connected");
+        }
+
+        final AttachmentViewer viewer = plugin.getAttachmentViewer(getPlayer());
+        if (viewer instanceof TrainCartsAttachmentViewer) {
+            return ((TrainCartsAttachmentViewer) viewer).createSpectatedFakePlayer(manager);
+        }
+        throw new IllegalStateException("TrainCartsAttachmentViewer unavailable");
+    }
+
+    /**
+     * Creates a head-only spectated fake player controller.
+     *
+     * @return Head-only spectated fake player controller
+     */
+    default SpectatedFakePlayerHead createSpectatedFakePlayerHead() {
+        return createSpectatedFakePlayerHead(null);
+    }
+
+    /**
+     * Creates a head-only spectated fake player controller.
+     *
+     * @param manager Optional attachment manager used for spawning virtual entities
+     * @return Head-only spectated fake player controller
+     */
+    default SpectatedFakePlayerHead createSpectatedFakePlayerHead(AttachmentManager manager) {
+        final TrainCarts plugin = getTrainCarts();
+        if (plugin == null || !plugin.isEnabled() || !isConnected()) {
+            throw new IllegalStateException("Player is not connected");
+        }
+
+        final AttachmentViewer viewer = plugin.getAttachmentViewer(getPlayer());
+        if (viewer instanceof TrainCartsAttachmentViewer) {
+            return ((TrainCartsAttachmentViewer) viewer).createSpectatedFakePlayerHead(manager);
+        }
+        throw new IllegalStateException("TrainCartsAttachmentViewer unavailable");
+    }
+
+    /**
+     * Gets the spectated fake player session this viewer client is currently relying on.
+     * This can still return a stopped session for a short period until client synchronization
+     * after stop() completes.
+     *
+     * @return client-active spectated fake player, or null if none is active
+     */
+    default SpectatedFakePlayer getClientActiveSpectatedFakePlayer() {
+        final TrainCarts plugin = getTrainCarts();
+        if (plugin == null || !plugin.isEnabled() || !isConnected()) {
+            return null;
+        }
+
+        final AttachmentViewer viewer = plugin.getAttachmentViewer(getPlayer());
+        if (viewer instanceof TrainCartsAttachmentViewer) {
+            return ((TrainCartsAttachmentViewer) viewer).getClientActiveSpectatedFakePlayer();
+        }
+        return null;
+    }
+
+    /**
+     * Public API for tracking and reading player view rotation changes. Primarily used to read incoming
+     * player rotation changes while the player is spectating another entity.
+     */
+    interface ViewRotationTracker {
+        ViewRotationTracker NOOP = new ViewRotationTracker() {
+            @Override
+            public void setUsePitchAdjustment(boolean usePitchAdjustment) {
+            }
+
+            @Override
+            public void setRotation(Rotation rotation) {
+            }
+
+            @Override
+            public void enable() {
+            }
+
+            @Override
+            public void stop() {
+            }
+
+            @Override
+            public Rotation readAndResetRotationChange() {
+                return Rotation.ZERO;
+            }
+
+            @Override
+            public Rotation getLastRotation() {
+                return null;
+            }
+        };
+
+        /**
+         * Enables this tracker. Starts listening to changes and starts updating the values read from
+         * {@link #readAndResetRotationChange()} and {@link #getLastRotation()}. Call after setting
+         * up the other options of this tracker.
+         */
+        void enable();
+
+        /**
+         * Stops this tracker. No longer updates rotation changes after this is called. If another tracker
+         * started meanwhile, does nothing but does still disable this tracker.
+         */
+        void stop();
+
+        /**
+         * Gets the yaw and pitch change that have accumulated since the last time this method was called.
+         *
+         * @return Read rotation changes
+         */
+        Rotation readAndResetRotationChange();
+
+        /**
+         * Gets the last-known absolute rotation of the actual player client.
+         *
+         * @return Last rotation
+         */
+        Rotation getLastRotation();
+
+        /**
+         * Sets the initial rotation this tracker will have, even before the player's rotation is read. Further look changes
+         * by the player will become a delta on top of this rotation. If called after the tracker is enabled, this
+         * will reset rotation to a new value without {@link #readAndResetRotationChange()} detecting it.
+         *
+         * @param rotation Rotation
+         */
+        void setRotation(Rotation rotation);
+
+        /**
+         * Sets whether to automatically adjust the player's pitch to stay within 15 degrees from 0. This will sync an update
+         * to the player resetting back to 0, allowing for infinite pitch rotation.
+         *
+         * @param usePitchAdjustment True to enable pitch adjustment logic
+         */
+        void setUsePitchAdjustment(boolean usePitchAdjustment);
+
+        /**
+         * Sets the initial rotation this tracker will have, even before the player's rotation is read. Further look changes
+         * by the player will become a delta on top of this rotation. If called after the tracker is enabled, this
+         * will reset rotation to a new value without {@link #readAndResetRotationChange()} detecting it.
+         *
+         * @param yaw Rotation yaw
+         * @param pitch Rotation pitch
+         */
+        default void setRotation(float yaw, float pitch) {
+            setRotation(new Rotation(yaw, pitch));
+        }
+
+        /**
+         * Immutable yaw/pitch rotation values.
+         */
+        final class Rotation {
+            public static final Rotation ZERO = new Rotation(0.0f, 0.0f);
+
+            public final float yaw;
+            public final float pitch;
+
+            public Rotation(float yaw, float pitch) {
+                this.yaw = yaw;
+                this.pitch = pitch;
+            }
+
+            public static Rotation fromPlayerEye(Location eyeLocation) {
+                return new Rotation(eyeLocation.getYaw(), eyeLocation.getPitch());
+            }
+
+            public static Rotation add(Rotation a, Rotation b) {
+                return new Rotation(a.yaw + b.yaw, a.pitch + b.pitch);
+            }
+
+            public static Rotation subtract(Rotation a, Rotation b) {
+                return new Rotation(a.yaw - b.yaw, a.pitch - b.pitch);
+            }
+
+            @Override
+            public String toString() {
+                return "Rotation{yaw=" + yaw + ", pitch=" + pitch + "}";
+            }
+        }
+    }
+
+    /**
+     * Starts a new view rotation tracking session that captures incoming yaw/pitch changes
+     * from the player. If another session was active before, it is replaced.
+     *
+     * @return New active view rotation tracker session
+     */
+    default ViewRotationTracker startViewRotationTracking() {
+        final TrainCarts plugin = getTrainCarts();
+        if (plugin == null || !plugin.isEnabled() || !isConnected()) {
+            return ViewRotationTracker.NOOP;
+        }
+
+        final AttachmentViewer viewer = plugin.getAttachmentViewer(getPlayer());
+        if (viewer instanceof TrainCartsAttachmentViewer) {
+            return ((TrainCartsAttachmentViewer) viewer).startViewRotationTracking();
+        }
+
+        return ViewRotationTracker.NOOP;
+    }
+
+    /**
      * Gets the Entity ID of the Player
      *
      * @return Player entity ID
@@ -261,7 +486,12 @@ public interface AttachmentViewer extends TrainCarts.Provider {
      * @return True if display entity location interpolation is supported for this client
      */
     default boolean supportsDisplayEntityLocationInterpolation() {
-        return CommonCapabilities.HAS_DISPLAY_ENTITY_LOCATION_INTERPOLATION && evaluateGameVersion(">=", "1.20.2");
+        // Note: 26.3 appears to have a client-side bug where trying to move a display entity around,
+        // causes random stutters and glitches that I can't find a workaround for.
+        // Related? https://report.bugs.mojang.com/servicedesk/customer/portal/2/MC-311974
+        return CommonCapabilities.HAS_DISPLAY_ENTITY_LOCATION_INTERPOLATION
+                && evaluateGameVersion(">=", "1.20.2")
+                && evaluateGameVersion("<", " 26.3");
     }
 
     /**
@@ -270,9 +500,20 @@ public interface AttachmentViewer extends TrainCarts.Provider {
      *
      * @return True if relative camera rotation updates are supported
      */
-    default boolean supportRelativeRotationUpdate() {
+    default boolean supportsRelativeRotationUpdate() {
         return (Common.evaluateMCVersion("<", "1.21.2") || Common.evaluateMCVersion(">=", "1.21.9")) &&
                 (evaluateGameVersion("<", "1.21.2") || evaluateGameVersion(">=", "1.21.9"));
+    }
+
+    /**
+     * Gets whether this viewer, and the server itself, supports sending multi-step movement packets for entities.
+     * This is a feature since 26.3 that allows the interpolation ticks to be changed for movement updates, and also
+     * allows chaining multiple updates in a row.
+     *
+     * @return True if multi-step movement updates are supported for this viewer
+     */
+    default boolean supportsMultiStepMovement() {
+        return Common.evaluateMCVersion(">=", "26.3") && evaluateGameVersion(">=", "26.3");
     }
 
     /**
@@ -403,6 +644,36 @@ public interface AttachmentViewer extends TrainCarts.Provider {
             return plugin.getAttachmentViewer(getPlayer()).createCollisionSurface(shulkerViewDistance);
         } else {
             return CollisionSurface.DISABLED;
+        }
+    }
+
+    /**
+     * Takes the Player's Eye location and resolves the first collision found. This is used in debug surface
+     * commands to dump details about surfaces.
+     *
+     * @return CollisionSurface that was hit first in the sweep, or {@link CollisionSurface#DISABLED} if none are in view of the Player
+     */
+    default CollisionSurface debugFindCollisionSurface() {
+        TrainCarts plugin = getTrainCarts();
+        if (plugin.isEnabled() && isConnected()) {
+            return plugin.getAttachmentViewer(getPlayer()).debugFindCollisionSurface();
+        } else {
+            return CollisionSurface.DISABLED;
+        }
+    }
+
+    /**
+     * Gets the active collision surface this player is currently (or last) standing on.
+     * Returns null if no collision surface is active for this player.
+     *
+     * @return Active collision surface, or null if none
+     */
+    default CollisionSurface getActiveSurface() {
+        TrainCarts plugin = getTrainCarts();
+        if (plugin.isEnabled() && isConnected()) {
+            return plugin.getAttachmentViewer(getPlayer()).getActiveSurface();
+        } else {
+            return null;
         }
     }
 
@@ -550,7 +821,12 @@ public interface AttachmentViewer extends TrainCarts.Provider {
             }
 
             @Override
-            public boolean update(Vector position, Quaternion orientation, boolean stopOnCollision) {
+            public boolean update(
+                    Vector position,
+                    OrientationMode orientationMode,
+                    Quaternion orientation,
+                    Consumer<PlayerMovementController.BlockCollisionEvent> onBlockCollision
+            ) {
                 return false;
             }
         };
@@ -571,6 +847,16 @@ public interface AttachmentViewer extends TrainCarts.Provider {
         boolean hasStopped();
 
         /**
+         * Runs server-side logic without a flight permission temporarily granted
+         * by this controller.
+         *
+         * @param action Logic to run
+         */
+        default void runWithoutForcedFlight(Runnable action) {
+            action.run();
+        }
+
+        /**
          * Gets the latest input received from the player while controlling it. If this
          * controller {@link #hasStopped()}, returns no more inputs.
          *
@@ -581,48 +867,53 @@ public interface AttachmentViewer extends TrainCarts.Provider {
         /**
          * Sends a new player position and look-orientation to the player. The player
          * will be updated to move to this new position and have its look-orientation
-         * updated to reflect the new orientation. The orientation will be updated
-         * relatively: the change in orientation is kept track of and that is
-         * synchronized to the player.
+         * updated to reflect the new absolute orientation.
          *
          * @param position New position for the Player viewer
+         * @param orientationMode Mode by which the orientation parameter is used
          * @param orientation New look-orientation for the Player viewer.
-         *                    Use <i>null</i> to leave look-orientation untouched.
-         * @param stopOnBlockCollision Whether to check for block collisions, and to stop movement
-         *                             control when such a block collision is identified.
+         * @param onBlockCollision Callback fired when movement collides with a block
+         *                         (or stationary collision element). The callback can call
+         *                         {@link PlayerMovementController.BlockCollisionEvent#stopSimulation()} to stop movement
+         *                         control and hand movement back.
          * @return True if the update was applied, False if the controller was/has been stopped
-         *         (due to block collision).
+         *         due to being stopped.
          */
-        boolean update(Vector position, Quaternion orientation, boolean stopOnBlockCollision);
+        boolean update(
+                Vector position,
+                OrientationMode orientationMode,
+                Quaternion orientation,
+                Consumer<PlayerMovementController.BlockCollisionEvent> onBlockCollision
+        );
 
         /**
          * Sends a new player position to the player. Look-orientation is not updated
          * and kept to the value of whatever it was before.
          *
          * @param position New position for the Player viewer
-         * @param stopOnBlockCollision Whether to check for block collisions, and to stop movement
-         *                             control when such a block collision is identified.
+         * @param onBlockCollision Callback fired when movement collides with a block
+         *                         (or stationary collision element). The callback can call
+         *                         {@link PlayerMovementController.BlockCollisionEvent#stopSimulation()} to stop movement
+         *                         control and hand movement back.
          * @return True if the update was applied, False if the controller was/has been stopped
-         *         (due to block collision).
+         *         due to being stopped.
          */
-        default boolean update(Vector position, boolean stopOnBlockCollision) {
-            return update(position, null, stopOnBlockCollision);
+        default boolean update(Vector position, Consumer<PlayerMovementController.BlockCollisionEvent> onBlockCollision) {
+            return update(position, OrientationMode.NONE, null, onBlockCollision);
         }
 
         /**
          * Sends a new player position and look-orientation to the player. The player
          * will be updated to move to this new position and have its look-orientation
-         * updated to reflect the new orientation. The orientation will be updated
-         * relatively: the change in orientation is kept track of and that is
-         * synchronized to the player.
+         * updated to reflect the new absolute orientation.
          *
          * @param position New position for the Player viewer
+         * @param orientationMode Mode by which the orientation parameter is used
          * @param orientation New look-orientation for the Player viewer.
-         *                    Use <i>null</i> to leave look-orientation untouched.
          * @return True if the update was applied, False if the controller was/has been stopped
          */
-        default boolean update(Vector position, Quaternion orientation) {
-            return update(position, orientation, false);
+        default boolean update(Vector position, OrientationMode orientationMode, Quaternion orientation) {
+            return update(position, orientationMode, orientation, null);
         }
 
         /**
@@ -633,7 +924,34 @@ public interface AttachmentViewer extends TrainCarts.Provider {
          * @return True if the update was applied, False if the controller was/has been stopped
          */
         default boolean update(Vector position) {
-            return update(position, false);
+            return update(position, (Consumer<PlayerMovementController.BlockCollisionEvent>) null);
+        }
+
+        /**
+         * Way by which this movement controller updates the player view using the orientation.
+         */
+        enum OrientationMode {
+            /** No orientation will be updated at all, value is ignored */
+            NONE,
+            /**
+             * Sets a new base orientation, but does not trigger any orientation change for the player.
+             * Use this when the orientation changes radically (player is being moved by something new).
+             */
+            ABSOLUTE_RESET,
+            /**
+             * Forces the player to look into the yaw/pitch direction using this orientation specified, and
+             * sets this value as a new absolute.
+             */
+            ABSOLUTE_LOOK_AT,
+            /**
+             * Pushes a new absolute orientation value. The delta between the previous orientation is tracked,
+             * and the player view is rotated along with it.
+             */
+            ABSOLUTE,
+            /**
+             * Pushes a new relative orientation value. The player view is rotated by this value.
+             */
+            RELATIVE
         }
 
         /**
@@ -642,6 +960,7 @@ public interface AttachmentViewer extends TrainCarts.Provider {
         final class Options {
             private boolean preserveInput = false;
             private boolean syncAsArmorStand = true;
+            private Vector initialMotion = null;
 
             /**
              * Creates new MovementController Options with the default configuration
@@ -670,14 +989,27 @@ public interface AttachmentViewer extends TrainCarts.Provider {
 
             /**
              * Sets whether position updates are synchronized as if the player is an Armorstand entity.
-             * This makes it so that the player moves in sync with surrounding armor stand entities.
-             * This is true by default.
+             * This makes it so that the client view moves in sync with surrounding armor stand entities.
+             * This applies to predicted movement controllers; spectated movement uses the normal
+             * client interpolation of virtual entities. This is true by default.
              *
              * @param sync Whether to sync as armorstand. True by default.
              * @return this
              */
             public Options syncAsArmorstand(boolean sync) {
                 syncAsArmorStand = sync;
+                return this;
+            }
+
+            /**
+             * Sets the initial motion to apply when movement control starts.
+             * If not set, defaults to no initial motion.
+             *
+             * @param initialMotion Initial motion vector
+             * @return this
+             */
+            public Options initialMotion(Vector initialMotion) {
+                this.initialMotion = (initialMotion == null) ? null : initialMotion.clone();
                 return this;
             }
 
@@ -697,6 +1029,15 @@ public interface AttachmentViewer extends TrainCarts.Provider {
              */
             public boolean isSyncAsArmorStand() {
                 return syncAsArmorStand;
+            }
+
+            /**
+             * Gets the configured initial motion to apply when movement control starts.
+             *
+             * @return Initial motion, or null if unset
+             */
+            public Vector getInitialMotion() {
+                return (initialMotion == null) ? null : initialMotion.clone();
             }
         }
     }

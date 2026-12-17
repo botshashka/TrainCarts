@@ -2,6 +2,7 @@ package com.bergerkiller.bukkit.tc.attachments.ui;
 
 import com.bergerkiller.bukkit.common.events.map.MapKeyEvent;
 import com.bergerkiller.bukkit.common.map.MapBlendMode;
+import com.bergerkiller.bukkit.common.map.MapCanvas;
 import com.bergerkiller.bukkit.common.map.MapColorPalette;
 import com.bergerkiller.bukkit.common.map.MapPlayerInput;
 import com.bergerkiller.bukkit.common.map.MapTexture;
@@ -14,7 +15,7 @@ import com.bergerkiller.bukkit.tc.TrainCarts;
  * Shows a simple focusable blinking icon that can be clicked (onClick())
  */
 public abstract class MapWidgetBlinkyButton extends MapWidget {
-    private MapTexture icon = MapTexture.createEmpty(16, 16);
+    private MapTexture icon_idle = MapTexture.createEmpty(16, 16);
     private MapTexture icon_disabled = MapTexture.createEmpty(16, 16);
     private MapTexture icon_blink_a = MapTexture.createEmpty(16, 16);
     private MapTexture icon_blink_b = MapTexture.createEmpty(16, 16);
@@ -40,41 +41,73 @@ public abstract class MapWidgetBlinkyButton extends MapWidget {
         return this;
     }
 
+    @Deprecated
     public MapWidgetBlinkyButton setIcon(String filename) {
         return this.setIcon(MapTexture.loadPluginResource(TrainCarts.plugin, "com/bergerkiller/bukkit/tc/textures/" + filename));
     }
 
     public MapWidgetBlinkyButton setIcon(MapTexture icon) {
-        this.icon = icon;
-        this.icon_blink_a.clear();
-        this.icon_blink_a.setBlendMode(MapBlendMode.NONE);
-        this.icon_blink_a.draw(this.icon, 0, 0);
-        this.icon_blink_a.setBlendMode(MapBlendMode.SUBTRACT);
-        this.icon_blink_a.fill(MapColorPalette.getColor(20, 20, 64));
-        this.icon_blink_b.clear();
-        this.icon_blink_b.setBlendMode(MapBlendMode.NONE);
-        this.icon_blink_b.draw(this.icon, 0, 0);
-        this.icon_blink_b.setBlendMode(MapBlendMode.ADD);
-        this.icon_blink_b.fill(MapColorPalette.getColor(80, 80, 0));
-        for (int x = 0; x < this.icon_disabled.getWidth(); x++) {
-            for (int y = 0; y < this.icon_disabled.getHeight(); y++) {
-                byte code = this.icon.readPixel(x, y);
-                if (MapColorPalette.isTransparent(code)) {
-                    this.icon_disabled.writePixel(x, y, code);
-                } else {
-                    java.awt.Color c = MapColorPalette.getRealColor(this.icon.readPixel(x, y));
-                    int avg = (c.getRed() + c.getGreen() + c.getBlue()) / 3;
-                    this.icon_disabled.writePixel(x, y, MapColorPalette.getColor(avg, avg, avg));
-                }
-            }
-        }
+        this.icon_idle = MapTexture.createEmpty(icon.getWidth(), icon.getHeight());
+        this.icon_disabled = MapTexture.createEmpty(icon.getWidth(), icon.getHeight());
+        this.icon_blink_a = MapTexture.createEmpty(icon.getWidth(), icon.getHeight());
+        this.icon_blink_b = MapTexture.createEmpty(icon.getWidth(), icon.getHeight());
+        createIconVariants(icon, this.icon_idle, this.icon_disabled, this.icon_blink_a, this.icon_blink_b);
         this.setSize(icon.getWidth(), icon.getHeight());
         this.invalidate();
         return this;
     }
 
+    protected void createIconVariants(
+            MapTexture icon,
+            MapTexture iconIdle,
+            MapTexture iconDisabled,
+            MapTexture iconBlinkA,
+            MapTexture iconBlinkB
+    ) {
+        // iconIdle/iconDisabled/iconBlinkA/iconBlinkB are provided pre-cleared by setIcon()
+        iconIdle.draw(icon, 0, 0);
+
+        iconBlinkA.setBlendMode(MapBlendMode.NONE);
+        iconBlinkA.draw(iconIdle, 0, 0);
+        iconBlinkA.setBlendMode(MapBlendMode.SUBTRACT);
+        iconBlinkA.fill(MapColorPalette.getColor(20, 20, 64));
+        iconBlinkA.setBlendMode(MapBlendMode.NONE);
+
+        iconBlinkB.setBlendMode(MapBlendMode.NONE);
+        iconBlinkB.draw(iconIdle, 0, 0);
+        iconBlinkB.setBlendMode(MapBlendMode.ADD);
+        iconBlinkB.fill(MapColorPalette.getColor(80, 80, 0));
+        iconBlinkB.setBlendMode(MapBlendMode.NONE);
+
+        drawGreyscale(iconDisabled, iconIdle, 0, 0);
+    }
+
+    /**
+     * Draws a texture icon onto a canvas, but converts all colors to greyscale first.
+     *
+     * @param target Canvas to draw onto
+     * @param icon Icon (texture) to draw
+     * @param tx Target x-coordinate (top-left)
+     * @param ty Target y-coordinate (top-left)
+     */
+    protected static void drawGreyscale(MapCanvas target, MapCanvas icon, int tx, int ty) {
+        boolean writeTransparentPixels = target.getBlendMode() == MapBlendMode.NONE;
+        for (int x = 0; x < icon.getWidth(); x++) {
+            for (int y = 0; y < icon.getHeight(); y++) {
+                byte code = icon.readPixel(x, y);
+                if (!MapColorPalette.isTransparent(code)) {
+                    java.awt.Color c = MapColorPalette.getRealColor(code);
+                    int avg = (c.getRed() + c.getGreen() + c.getBlue()) / 3;
+                    target.writePixel(tx + x, ty + y, MapColorPalette.getColor(avg, avg, avg));
+                } else if (writeTransparentPixels) {
+                    target.writePixel(tx + x, ty + y, code);
+                }
+            }
+        }
+    }
+
     public MapTexture getIcon() {
-        return this.icon;
+        return this.icon_idle;
     }
 
     private void setBlink(boolean mode) {
@@ -107,7 +140,7 @@ public abstract class MapWidgetBlinkyButton extends MapWidget {
         if (!this.isEnabled()) {
             this.view.draw(this.icon_disabled, 0, 0);
         } else if (!this.isFocused()) {
-            this.view.draw(this.icon, 0, 0);
+            this.view.draw(this.icon_idle, 0, 0);
         } else if (this.blinkMode) {
             this.view.draw(this.icon_blink_a, 0, 0);
         } else {

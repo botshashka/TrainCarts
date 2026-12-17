@@ -3,23 +3,20 @@ package com.bergerkiller.bukkit.tc.attachments.ui;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
 
 import com.bergerkiller.bukkit.common.map.MapFont;
-import com.bergerkiller.bukkit.common.utils.WorldUtil;
 import com.bergerkiller.bukkit.common.wrappers.BlockData;
+import com.bergerkiller.bukkit.tc.Util;
 import com.bergerkiller.bukkit.tc.attachments.api.AttachmentManager;
 import com.bergerkiller.bukkit.tc.attachments.config.AttachmentConfig;
 import com.bergerkiller.bukkit.tc.attachments.control.CartAttachmentBlock;
 import com.bergerkiller.bukkit.tc.controller.components.AttachmentControllerMember;
 import com.bergerkiller.bukkit.tc.utils.SetCallbackCollector;
 import org.bukkit.ChatColor;
-import org.bukkit.block.Block;
 import org.bukkit.entity.Player;
-import org.bukkit.event.Event;
-import org.bukkit.event.block.Action;
-import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.inventory.ItemStack;
 
 import com.bergerkiller.bukkit.common.config.ConfigurationNode;
@@ -31,7 +28,6 @@ import com.bergerkiller.bukkit.common.map.MapPlayerInput.Key;
 import com.bergerkiller.bukkit.common.map.widgets.MapWidget;
 import com.bergerkiller.bukkit.common.resources.SoundEffect;
 import com.bergerkiller.bukkit.common.utils.LogicUtil;
-import com.bergerkiller.bukkit.tc.TrainCarts;
 import com.bergerkiller.bukkit.tc.attachments.api.Attachment;
 import com.bergerkiller.bukkit.tc.attachments.api.AttachmentType;
 import com.bergerkiller.bukkit.tc.attachments.api.AttachmentTypeRegistry;
@@ -47,7 +43,9 @@ import com.bergerkiller.bukkit.tc.controller.MinecartMember;
  * A single attachment node in the attachment node tree, containing
  * the configuration for the node.
  */
-public class MapWidgetAttachmentNode extends MapWidget implements ItemDropTarget {
+public class MapWidgetAttachmentNode extends MapWidget
+        implements ItemDropTarget, BlockDataDropTarget, CachedAttachmentIcon.TypeConfigAccessor
+{
     private static final int COL_WIDTH = 17;
     private final MapWidgetAttachmentTree tree;
     private static MapTexture expanded_icon = null;
@@ -56,7 +54,7 @@ public class MapWidgetAttachmentNode extends MapWidget implements ItemDropTarget
     private final List<MapWidgetAttachmentNode> attachments = new ArrayList<>();
     private MapWidgetAttachmentNode parentAttachment = null;
     private int col, row;
-    private MapTexture icon = null;
+    private final CachedAttachmentIcon cachedIcon = new CachedAttachmentIcon(this);
     private boolean changingOrder = false;
     private boolean expanded = true;
     private MapWidgetMenuButton appearanceMenuButton;
@@ -491,24 +489,19 @@ public class MapWidgetAttachmentNode extends MapWidget implements ItemDropTarget
     }
 
     @Override
-    public void onBlockInteract(PlayerInteractEvent event) {
-        // If this is a block attachment, set the block
+    public boolean acceptBlockData(BlockData blockData) {
+        // If this is a block attachment, set the block data
         // TODO: Make this generic and part of the Type API
-        if (event.getAction() == Action.RIGHT_CLICK_BLOCK &&
-            this.getType() == CartAttachmentBlock.TYPE
-        ) {
-            Block block = event.getClickedBlock();
-            if (block != null) {
-                BlockData blockData = WorldUtil.getBlockData(block);
-                this.getConfig().set("blockData", blockData.serializeToString());
-                sendStatusChange(MapEventPropagation.DOWNSTREAM, "changed");
+        if (this.getType() == CartAttachmentBlock.TYPE) {
+            Util.setConfigBlockDataOptional(this.getConfig(), "block", Optional.of(blockData));
+            sendStatusChange(MapEventPropagation.DOWNSTREAM, "changed");
 
-                // Redraw the appearance icon
-                this.resetIcon();
-                ((MapWidgetMenuButton) this.getWidget(0)).setIcon(getIcon());
-                event.setUseInteractedBlock(Event.Result.DENY);
-            }
+            // Redraw the appearance icon
+            this.resetIcon();
+            ((MapWidgetMenuButton) this.getWidget(0)).setIcon(getIcon());
+            return true;
         }
+        return false;
     }
 
     @Override
@@ -606,7 +599,7 @@ public class MapWidgetAttachmentNode extends MapWidget implements ItemDropTarget
     }
 
     public void resetIcon() {
-        this.icon = null;
+        this.cachedIcon.invalidate();
     }
 
     public void setChangingOrder(boolean changing) {
@@ -638,15 +631,7 @@ public class MapWidgetAttachmentNode extends MapWidget implements ItemDropTarget
     }
 
     private MapTexture getIcon() {
-        if (this.icon == null) {
-            AttachmentType type = this.getType();
-            if (type == null) {
-                this.icon = MapTexture.loadPluginResource(TrainCarts.plugin, "com/bergerkiller/bukkit/tc/textures/attachments/missing.png");
-            } else {
-                this.icon = this.getType().getIcon(this.getConfig());
-            }
-        }
-        return this.icon;
+        return this.cachedIcon.getIcon();
     }
 
     @Override

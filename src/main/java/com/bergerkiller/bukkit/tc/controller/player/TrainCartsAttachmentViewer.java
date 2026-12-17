@@ -1,8 +1,12 @@
 package com.bergerkiller.bukkit.tc.controller.player;
 
 import com.bergerkiller.bukkit.common.controller.VehicleMountController;
+import com.bergerkiller.bukkit.common.events.PacketReceiveEvent;
+import com.bergerkiller.bukkit.common.events.PacketSendEvent;
 import com.bergerkiller.bukkit.common.math.Quaternion;
+import com.bergerkiller.bukkit.common.protocol.PacketListener;
 import com.bergerkiller.bukkit.common.protocol.CommonPacket;
+import com.bergerkiller.bukkit.common.protocol.PacketType;
 import com.bergerkiller.bukkit.common.protocol.PlayerGameInfo;
 import com.bergerkiller.bukkit.common.utils.PlayerUtil;
 import com.bergerkiller.bukkit.tc.TrainCarts;
@@ -12,6 +16,7 @@ import com.bergerkiller.bukkit.tc.attachments.surface.CollisionSurfaceTracker;
 import com.bergerkiller.bukkit.tc.attachments.surface.StationaryCollisionElement;
 import com.bergerkiller.bukkit.tc.controller.player.network.PacketQueue;
 import com.bergerkiller.bukkit.tc.controller.player.network.PlayerClientSynchronizer;
+import com.bergerkiller.bukkit.tc.controller.player.network.PlayerPacketListener;
 import com.bergerkiller.bukkit.tc.controller.player.pmc.PlayerMovementController;
 import com.bergerkiller.generated.net.minecraft.network.protocol.PacketHandle;
 import org.bukkit.entity.Player;
@@ -35,13 +40,21 @@ public final class TrainCartsAttachmentViewer implements AttachmentViewer {
     private final double armorStandButtOffset;
     private final boolean supportsDisplayEntityLocationInterpolation;
     private final boolean supportsDisplayEntities;
-    private final boolean supportRelativeRotationUpdate;
+    private final boolean supportsRelativeRotationUpdate;
+    private final boolean supportsMultiStepMovement;
     // Components
     private final PacketQueue packetQueue;
     private final PlayerClientSynchronizer playerClientSynchronizer;
     private final Object activeMovementControllerLock;
     private volatile MovementControllerTicket activeMovementController;
     CollisionSurfaceTracker collisionSurfaceTracker;
+    private final Object viewRotationTrackingLock;
+    private volatile ViewRotationTrackerImpl activeViewRotationTracker;
+    private volatile ViewRotationTrackerSessionImpl activeViewRotationTrackerSession;
+    private volatile PlayerPacketListener<ViewRotationPacketListener> viewRotationPacketListener;
+    private final Object spectatedFakePlayerLock;
+    private SpectatedFakePlayer spectatedFakePlayerActive;
+    private volatile SpectatedFakePlayer spectatedFakePlayerClientActive;
 
     TrainCartsAttachmentViewer(TrainCarts plugin, Player player, PlayerGameInfo playerGameInfo, PacketQueue packetQueue) {
         this.plugin = plugin;
@@ -51,12 +64,20 @@ public final class TrainCartsAttachmentViewer implements AttachmentViewer {
         this.armorStandButtOffset = AttachmentViewer.super.getArmorStandButtOffset();
         this.supportsDisplayEntityLocationInterpolation = AttachmentViewer.super.supportsDisplayEntityLocationInterpolation();
         this.supportsDisplayEntities = AttachmentViewer.super.supportsDisplayEntities();
-        this.supportRelativeRotationUpdate = AttachmentViewer.super.supportRelativeRotationUpdate();
+        this.supportsRelativeRotationUpdate = AttachmentViewer.super.supportsRelativeRotationUpdate();
+        this.supportsMultiStepMovement = AttachmentViewer.super.supportsMultiStepMovement();
         this.packetQueue = packetQueue;
         this.playerClientSynchronizer = plugin.getPlayerClientSynchronizerProvider().forViewer(this);
         this.activeMovementControllerLock = new MovementControllerTicket();
         this.activeMovementController = new MovementControllerTicket();
         this.collisionSurfaceTracker = null;
+        this.viewRotationTrackingLock = new Object();
+        this.activeViewRotationTracker = null;
+        this.activeViewRotationTrackerSession = null;
+        this.viewRotationPacketListener = null;
+        this.spectatedFakePlayerLock = new Object();
+        this.spectatedFakePlayerActive = null;
+        this.spectatedFakePlayerClientActive = null;
     }
 
     PacketQueue getPacketQueue() {
@@ -94,8 +115,13 @@ public final class TrainCartsAttachmentViewer implements AttachmentViewer {
     }
 
     @Override
-    public boolean supportRelativeRotationUpdate() {
-        return supportRelativeRotationUpdate;
+    public boolean supportsRelativeRotationUpdate() {
+        return supportsRelativeRotationUpdate;
+    }
+
+    @Override
+    public boolean supportsMultiStepMovement() {
+        return supportsMultiStepMovement;
     }
 
     @Override
@@ -176,6 +202,18 @@ public final class TrainCartsAttachmentViewer implements AttachmentViewer {
     }
 
     @Override
+    public CollisionSurface debugFindCollisionSurface() {
+        CollisionSurfaceTracker collisionSurfaceTracker = this.collisionSurfaceTracker;
+        return collisionSurfaceTracker == null ? CollisionSurface.DISABLED : collisionSurfaceTracker.findSurfaceLookingAt();
+    }
+
+    @Override
+    public CollisionSurface getActiveSurface() {
+        CollisionSurfaceTracker collisionSurfaceTracker = this.collisionSurfaceTracker;
+        return collisionSurfaceTracker == null ? null : collisionSurfaceTracker.getActiveSurface();
+    }
+
+    @Override
     public void forAllStationaryCollisionElements(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, Consumer<StationaryCollisionElement> action) {
         CollisionSurfaceTracker collisionSurfaceTracker = this.collisionSurfaceTracker;
         if (collisionSurfaceTracker != null) {
@@ -183,6 +221,266 @@ public final class TrainCartsAttachmentViewer implements AttachmentViewer {
                     minX, minY, minZ, maxX, maxY, maxZ,
                     action
             );
+        }
+    }
+
+    @Override
+    public SpectatedFakePlayer createSpectatedFakePlayer() {
+        return new SpectatedFakePlayer(this);
+    }
+
+    @Override
+    public SpectatedFakePlayer createSpectatedFakePlayer(com.bergerkiller.bukkit.tc.attachments.api.AttachmentManager manager) {
+        return new SpectatedFakePlayer(this, manager);
+    }
+
+    @Override
+    public SpectatedFakePlayerHead createSpectatedFakePlayerHead() {
+        return new SpectatedFakePlayerHead(this);
+    }
+
+    @Override
+    public SpectatedFakePlayerHead createSpectatedFakePlayerHead(com.bergerkiller.bukkit.tc.attachments.api.AttachmentManager manager) {
+        return new SpectatedFakePlayerHead(this, manager);
+    }
+
+    public SpectatedFakePlayer getClientActiveSpectatedFakePlayer() {
+        return this.spectatedFakePlayerClientActive;
+    }
+
+    @Override
+    public ViewRotationTracker startViewRotationTracking() {
+        synchronized (viewRotationTrackingLock) {
+            ViewRotationTrackerImpl tracker = activeViewRotationTracker;
+            if (tracker != null && !tracker.requestUse()) {
+                tracker = null;
+            }
+            if (tracker == null) {
+                tracker = new ViewRotationTrackerImpl(this, new ViewRotationTrackerImpl.TrackerControl() {
+                    @Override
+                    public void enable(ViewRotationTrackerImpl tracker) {
+                        enableViewRotationTracking(tracker);
+                    }
+
+                    @Override
+                    public void stop(ViewRotationTrackerImpl tracker) {
+                        stopViewRotationTracking(tracker);
+                    }
+                });
+            }
+            activeViewRotationTracker = tracker;
+            ViewRotationTrackerSessionImpl session = new ViewRotationTrackerSessionImpl(tracker);
+            activeViewRotationTrackerSession = session;
+            tracker.setSession(session);
+            if (viewRotationPacketListener == null) {
+                viewRotationPacketListener = createPacketListener(new ViewRotationPacketListener(),
+                        PacketType.IN_POSITION_LOOK, PacketType.IN_POSITION, PacketType.IN_LOOK);
+            }
+            return session;
+        }
+    }
+
+    void onSpectatedFakePlayerCreated(SpectatedFakePlayer fakePlayer) {
+        final SpectatedFakePlayer previous;
+        synchronized (this.spectatedFakePlayerLock) {
+            previous = (this.spectatedFakePlayerActive != fakePlayer) ? this.spectatedFakePlayerActive : null;
+        }
+        if (previous != null) {
+            previous.stop();
+        }
+        synchronized (this.spectatedFakePlayerLock) {
+            this.spectatedFakePlayerActive = fakePlayer;
+        }
+    }
+
+    void onSpectatedFakePlayerActive(SpectatedFakePlayer fakePlayer, boolean active) {
+        SpectatedFakePlayer previous = null;
+        boolean scheduleClientActiveClear = false;
+        synchronized (this.spectatedFakePlayerLock) {
+            if (active) {
+                previous = (this.spectatedFakePlayerActive != fakePlayer) ? this.spectatedFakePlayerActive : null;
+                this.spectatedFakePlayerActive = fakePlayer;
+                this.spectatedFakePlayerClientActive = fakePlayer;
+            } else if (this.spectatedFakePlayerActive == fakePlayer) {
+                this.spectatedFakePlayerActive = null;
+                scheduleClientActiveClear = (this.spectatedFakePlayerClientActive == fakePlayer);
+            }
+        }
+
+        if (previous != null) {
+            previous.stop();
+        }
+        if (scheduleClientActiveClear) {
+            this.getClientSynchronizer().synchronize(() -> {
+                synchronized (this.spectatedFakePlayerLock) {
+                    if (this.spectatedFakePlayerClientActive == fakePlayer) {
+                        this.spectatedFakePlayerClientActive = null;
+                    }
+                }
+            });
+        }
+    }
+
+    void stopTrackedSpectatedFakePlayers() {
+        final SpectatedFakePlayer activePlayer;
+        synchronized (this.spectatedFakePlayerLock) {
+            activePlayer = this.spectatedFakePlayerActive;
+            this.spectatedFakePlayerActive = null;
+            this.spectatedFakePlayerClientActive = null;
+        }
+
+        if (activePlayer != null) {
+            activePlayer.stop();
+        }
+    }
+
+    void onRemoved() {
+        CollisionSurfaceTracker collisionSurfaceTracker = this.collisionSurfaceTracker;
+        if (collisionSurfaceTracker != null) {
+            collisionSurfaceTracker.onViewerRemoved();
+        }
+        stopViewRotationTracking();
+        stopTrackedSpectatedFakePlayers();
+        stopControllingMovement();
+    }
+
+    void stopViewRotationTracking() {
+        synchronized (viewRotationTrackingLock) {
+            if (activeViewRotationTracker != null) {
+                activeViewRotationTracker.markStoppedByReplacement();
+                activeViewRotationTracker = null;
+                activeViewRotationTrackerSession = null;
+            }
+            if (viewRotationPacketListener != null) {
+                viewRotationPacketListener.disable();
+            }
+        }
+    }
+
+    private void enableViewRotationTracking(ViewRotationTrackerImpl tracker) {
+        synchronized (viewRotationTrackingLock) {
+            if (tracker != activeViewRotationTracker) {
+                return;
+            }
+
+            PlayerPacketListener<?> listener = viewRotationPacketListener;
+            if (listener != null) {
+                listener.enable();
+            }
+        }
+    }
+
+    private void stopViewRotationTracking(ViewRotationTrackerImpl tracker) {
+        synchronized (viewRotationTrackingLock) {
+            if (tracker != activeViewRotationTracker) {
+                return;
+            }
+            activeViewRotationTracker = null;
+            activeViewRotationTrackerSession = null;
+
+            PlayerPacketListener<?> listener = viewRotationPacketListener;
+            if (listener != null) {
+                listener.disable();
+            }
+        }
+    }
+
+    private final class ViewRotationPacketListener implements PacketListener {
+        @Override
+        public void onPacketReceive(PacketReceiveEvent event) {
+            ViewRotationTrackerImpl tracker = activeViewRotationTracker;
+            if (tracker != null) {
+                tracker.onPacketReceive(event);
+            }
+        }
+
+        @Override
+        public void onPacketSend(PacketSendEvent event) {
+        }
+    }
+
+    /**
+     * Session-specific handle for a shared tracker core. Once a newer handle is created,
+     * this old handle becomes a no-op so concurrent systems cannot interfere with each other.
+     */
+    private final class ViewRotationTrackerSessionImpl implements ViewRotationTracker, ViewRotationTrackerImpl.RotationSession {
+        private final ViewRotationTrackerImpl delegate;
+        private final Object stateLock = new Object();
+        private Rotation pendingRotation = Rotation.ZERO;
+        private Rotation lastRotation = null;
+
+        ViewRotationTrackerSessionImpl(ViewRotationTrackerImpl delegate) {
+            this.delegate = delegate;
+        }
+
+        private boolean isActiveSession() {
+            return this == activeViewRotationTrackerSession && delegate == activeViewRotationTracker;
+        }
+
+        @Override
+        public void setUsePitchAdjustment(boolean usePitchAdjustment) {
+            if (isActiveSession()) {
+                delegate.setUsePitchAdjustment(usePitchAdjustment);
+            }
+        }
+
+        @Override
+        public void setRotation(Rotation rotation) {
+            if (isActiveSession()) {
+                delegate.setRotation(rotation);
+            }
+        }
+
+        @Override
+        public void enable() {
+            if (isActiveSession()) {
+                delegate.enable();
+            }
+        }
+
+        @Override
+        public void stop() {
+            if (isActiveSession()) {
+                delegate.stop();
+            }
+        }
+
+        @Override
+        public Rotation readAndResetRotationChange() {
+            if (!isActiveSession()) {
+                return Rotation.ZERO;
+            }
+            synchronized (stateLock) {
+                Rotation result = pendingRotation;
+                pendingRotation = Rotation.ZERO;
+                return result;
+            }
+        }
+
+        @Override
+        public Rotation getLastRotation() {
+            if (!isActiveSession()) {
+                return null;
+            }
+            synchronized (stateLock) {
+                return lastRotation;
+            }
+        }
+
+        @Override
+        public void pushRotation(Rotation newRotation, Rotation changes) {
+            if (!isActiveSession()) {
+                return;
+            }
+
+            synchronized (stateLock) {
+                if (pendingRotation == null) {
+                    pendingRotation = changes;
+                } else {
+                    pendingRotation = Rotation.add(pendingRotation, changes);
+                }
+                lastRotation = newRotation;
+            }
         }
     }
 
@@ -226,13 +524,24 @@ public final class TrainCartsAttachmentViewer implements AttachmentViewer {
         }
 
         @Override
+        public void runWithoutForcedFlight(Runnable action) {
+            controller.get().runWithoutForcedFlight(action);
+        }
+
+        @Override
         public Input getInput() {
             return controller.get().getInput();
         }
 
         @Override
-        public boolean update(Vector position, Quaternion orientation, boolean stopOnCollision) {
-            return controller.get().update(position, orientation, stopOnCollision);
+        public boolean update(
+                Vector position,
+                OrientationMode orientationMode,
+                Quaternion orientation,
+                Consumer<PlayerMovementController.BlockCollisionEvent> onBlockCollision
+        ) {
+            return controller.get().update(position, orientationMode, orientation, onBlockCollision);
         }
+
     }
 }

@@ -3,6 +3,7 @@ package com.bergerkiller.bukkit.tc.controller;
 import com.bergerkiller.bukkit.common.bases.IntVector3;
 import com.bergerkiller.bukkit.common.bases.mutable.VectorAbstract;
 import com.bergerkiller.bukkit.common.config.ConfigurationNode;
+import com.bergerkiller.bukkit.common.controller.Tickable;
 import com.bergerkiller.bukkit.common.entity.CommonEntity;
 import com.bergerkiller.bukkit.common.entity.type.CommonMinecart;
 import com.bergerkiller.bukkit.common.inventory.ItemParser;
@@ -12,9 +13,11 @@ import com.bergerkiller.bukkit.common.utils.CommonUtil;
 import com.bergerkiller.bukkit.common.utils.FaceUtil;
 import com.bergerkiller.bukkit.common.utils.LogicUtil;
 import com.bergerkiller.bukkit.common.utils.MathUtil;
+import com.bergerkiller.bukkit.common.wrappers.ChatText;
 import com.bergerkiller.bukkit.common.wrappers.LongHashSet;
 import com.bergerkiller.bukkit.common.wrappers.LongHashSet.LongIterator;
 import com.bergerkiller.bukkit.tc.actions.MemberActionLaunchDirection;
+import com.bergerkiller.bukkit.tc.controller.components.PerformanceTrackerGroup;
 import com.bergerkiller.bukkit.tc.controller.components.SignTracker;
 import com.bergerkiller.bukkit.tc.exception.GroupUnloadedException;
 import com.bergerkiller.bukkit.tc.exception.MemberMissingException;
@@ -32,6 +35,7 @@ import com.bergerkiller.bukkit.tc.controller.components.RailState;
 import com.bergerkiller.bukkit.tc.controller.components.RailTracker.TrackedRail;
 import com.bergerkiller.bukkit.tc.controller.components.RailTracker.TrackedRailWalker;
 import com.bergerkiller.bukkit.tc.controller.components.RailTrackerGroup;
+import com.bergerkiller.bukkit.tc.controller.components.SurfaceTrackerGroup;
 import com.bergerkiller.bukkit.tc.controller.type.MinecartMemberChest;
 import com.bergerkiller.bukkit.tc.controller.type.MinecartMemberFurnace;
 import com.bergerkiller.bukkit.tc.controller.status.TrainStatus;
@@ -54,11 +58,13 @@ import com.bergerkiller.bukkit.tc.utils.ChunkArea;
 import com.bergerkiller.bukkit.tc.utils.TrackWalkingPoint;
 import com.bergerkiller.generated.net.minecraft.world.level.chunk.LevelChunkHandle;
 
+import org.bukkit.ChatColor;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
+import org.bukkit.entity.Entity;
 import org.bukkit.entity.EntityType;
 import org.bukkit.entity.Player;
 import org.bukkit.inventory.Inventory;
@@ -69,14 +75,17 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
 
-public class MinecartGroup extends MinecartGroupStore implements IPropertiesHolder, AnimationController, TrainStatusProvider, TrainCarts.Provider {
+public class MinecartGroup extends MinecartGroupStore implements IPropertiesHolder, AnimationController, TrainStatusProvider, TrainCarts.Provider, Tickable {
     private static final long serialVersionUID = 3;
     private static final LongHashSet chunksBuffer = new LongHashSet(50);
     private final TrainCarts traincarts;
@@ -87,7 +96,8 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
     private final ActionTrackerGroup actionTracker = new ActionTrackerGroup(this);
     private final ObstacleTracker obstacleTracker = new ObstacleTracker(this);
     private final AttachmentControllerGroup attachmentController = new AttachmentControllerGroup(this);
-    protected long lastSync = Long.MIN_VALUE;
+    private final PerformanceTrackerGroup performanceTracker = new PerformanceTrackerGroup();
+    private final SurfaceTrackerGroup surfaceTracker = new SurfaceTrackerGroup(this);
     private TrainProperties prop = null;
     private boolean breakPhysics = false;
     private int teleportImmunityTick = 0;
@@ -95,6 +105,7 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
     private int updateStepCount = 1;
     private int updateStepNr = 1;
     private boolean unloaded = false;
+    private final AutomatedEnterState automatedEnterState = new AutomatedEnterState();
 
     protected MinecartGroup(TrainCarts traincarts) {
         this.traincarts = traincarts;
@@ -136,6 +147,28 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
         }
         this.prop = properties;
         TrainPropertiesStore.bindGroupToProperties(this.prop, this);
+    }
+
+    /**
+     * Checks whether an entity is allowed to automatically enter any Minecart in this train.
+     * This state is tracked at group-level so all carts in this train share the same cooldown.
+     *
+     * @param entity Entity to check
+     * @return True if this entity can enter, False if not
+     */
+    public boolean canAutomatedEnter(Entity entity) {
+        return this.automatedEnterState.canEnter(entity);
+    }
+
+    /**
+     * Resets the automated enter timer for one entity, waiting the configured
+     * tick delay before that entity can automatically enter any Minecart in this train again.
+     * The cooldown applies to all members of this group.
+     *
+     * @param entity Entity for which to reset the automated enter timer
+     */
+    public void resetAutomatedEnterTimer(Entity entity) {
+        this.automatedEnterState.add(entity, TCConfig.automatedEnterDelay);
     }
 
     /**
@@ -298,6 +331,59 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
      */
     public AttachmentControllerGroup getAttachments() {
         return this.attachmentController;
+    }
+
+    /**
+     * Gets the performance tracker that keeps track of the update ({@link #onTick()} time durations
+     * of this group.
+     *
+     * @return Performance Tracker
+     */
+    public PerformanceTrackerGroup getPerformanceTracker() {
+        return performanceTracker;
+    }
+
+    /**
+     * Gets the Surface Tracker that keeps track of what surfaces players are on for this train.
+     *
+     * @return surface tracker
+     */
+    public SurfaceTrackerGroup getSurfaces() {
+        return surfaceTracker;
+    }
+
+    /**
+     * Creates the information summary displayed when players hover over an item in the train
+     * list command.
+     *
+     * @return List summary detailing some information and stats about this group
+     */
+    public ChatText getListSummary() {
+        String trainName = getProperties().getTrainName();
+        ChatText text = ChatText.fromMessage(ChatColor.GREEN.toString() + ChatColor.UNDERLINE + trainName);
+        StringBuilder hoverTextContent = new StringBuilder();
+
+        // Name itself (might be hard to see what item is hovered)
+        hoverTextContent.append(ChatColor.WHITE).append(trainName);
+
+        // Location of the head of the train
+        {
+            CommonEntity<?> head = head().getEntity();
+            String worldName = head.getWorld().getName();
+            IntVector3 block = head.loc.block();
+
+            hoverTextContent.append('\n').append(ChatColor.GREEN).append("Loaded in world ")
+                    .append(ChatColor.YELLOW).append(worldName)
+                    .append(ChatColor.GREEN).append(" at ")
+                    .append(ChatColor.WHITE).append(block.x).append("/").append(block.y).append("/").append(block.z);
+        }
+
+        // Performance stats
+        hoverTextContent.append('\n').append(ChatColor.GREEN);
+        getPerformanceTracker().appendStatsMessage(hoverTextContent);
+
+        text.setHoverText(hoverTextContent.toString());
+        return text;
     }
 
     public MinecartMember<?> head(int index) {
@@ -496,6 +582,7 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
     private void onCompositionChanged() {
         this.chunkAreaValid = false;
         this.attachmentController.notifyGroupCompositionChanged();
+        this.surfaceTracker.invalidate();
     }
 
     // Called before addMember to fire the MemberAddEvent
@@ -516,6 +603,10 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
     private void onMemberAdded(MinecartMember<?> member) {
         onCompositionChanged();
         notifyPhysicsChange();
+        MinecartGroup previousGroup = member.group;
+        if (previousGroup != null && previousGroup != this) {
+            this.automatedEnterState.mergeFrom(previousGroup.automatedEnterState);
+        }
         member.setGroup(this);
         getSignTracker().updatePosition();
         getProperties().add(member.getProperties());
@@ -556,6 +647,7 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
             }
             gnew = MinecartGroupStore.createSplitFrom(this.getProperties(),
                     splitMembers.toArray(new MinecartMember[0]));
+            gnew.automatedEnterState.loadFrom(this.automatedEnterState);
         }
 
         //Remove this train if now empty
@@ -587,7 +679,9 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
                 mm.group = null;
 
                 // Create and assign a new group to this member with the properties already created earlier
-                mm.group = MinecartGroupStore.createSplitFrom(properties, mm);
+                MinecartGroup splitGroup = MinecartGroupStore.createSplitFrom(properties, mm);
+                splitGroup.automatedEnterState.loadFrom(this.automatedEnterState);
+                mm.group = splitGroup;
             }
         }
         super.clear();
@@ -1692,6 +1786,110 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
     }
 
     /**
+     * Stores automated-enter cooldowns for entities by UUID.
+     * <p>
+     * Cooldowns are stored as absolute server tick deadlines using
+     * {@link CommonUtil#getServerTicks()}, avoiding per-tick decrement work.
+     * This state can be copied when groups split and merged when groups combine.
+     * When merging, the highest absolute deadline per entity is kept so cooldowns
+     * are never shortened by train recomposition.
+     */
+    private static final class AutomatedEnterState {
+        private final Map<UUID, Integer> blockedUntilTickByEntity = new HashMap<>();
+        private int nextCleanupTick = Integer.MIN_VALUE;
+
+        /**
+         * Checks whether an entity is currently not blocked by cooldown.
+         *
+         * @param entity Entity to check
+         * @return True if automated entering is currently allowed
+         */
+        public boolean canEnter(Entity entity) {
+            int currentTick = CommonUtil.getServerTicks();
+            this.cleanupExpired(currentTick);
+
+            UUID entityUUID = entity.getUniqueId();
+            Integer blockedUntilTick = blockedUntilTickByEntity.get(entityUUID);
+            if (blockedUntilTick == null) {
+                return true;
+            }
+            if (currentTick >= blockedUntilTick.intValue()) {
+                blockedUntilTickByEntity.remove(entityUUID);
+                return true;
+            }
+            return false;
+        }
+
+        /**
+         * Adds or refreshes cooldown for one entity.
+         * If the entity already has a cooldown, the farthest absolute deadline is kept.
+         *
+         * @param entity Entity to block from automated enter
+         * @param ticks Cooldown duration in ticks
+         */
+        public void add(Entity entity, int ticks) {
+            if (ticks <= 0) {
+                return;
+            }
+            int currentTick = CommonUtil.getServerTicks();
+            this.cleanupExpired(currentTick);
+
+            UUID entityUUID = entity.getUniqueId();
+            int blockedUntilTick = currentTick + ticks;
+            Integer previousBlockedUntilTick = blockedUntilTickByEntity.get(entityUUID);
+            if (previousBlockedUntilTick == null || blockedUntilTick > previousBlockedUntilTick.intValue()) {
+                blockedUntilTickByEntity.put(entityUUID, blockedUntilTick);
+            }
+        }
+
+        /**
+         * Removes entries with expired deadlines.
+         * This runs lazily at most once every 20 ticks.
+         */
+        private void cleanupExpired(int currentTick) {
+            if (currentTick < this.nextCleanupTick) {
+                return;
+            }
+            this.nextCleanupTick = currentTick + 20;
+
+            Iterator<Map.Entry<UUID, Integer>> iter = blockedUntilTickByEntity.entrySet().iterator();
+            while (iter.hasNext()) {
+                if (currentTick >= iter.next().getValue().intValue()) {
+                    iter.remove();
+                }
+            }
+        }
+
+        /**
+         * Replaces this state with a copy of another state's cooldown entries.
+         * Used when a group is split and the new group should inherit cooldowns.
+         *
+         * @param other State to copy from
+         */
+        public void loadFrom(AutomatedEnterState other) {
+            this.blockedUntilTickByEntity.clear();
+            this.blockedUntilTickByEntity.putAll(other.blockedUntilTickByEntity);
+            this.cleanupExpired(CommonUtil.getServerTicks());
+        }
+
+        /**
+         * Merges in cooldowns from another state.
+         * For entities present in both states, the highest absolute deadline is kept.
+         *
+         * @param other State to merge from
+         */
+        public void mergeFrom(AutomatedEnterState other) {
+            int currentTick = CommonUtil.getServerTicks();
+            this.cleanupExpired(currentTick);
+            for (Map.Entry<UUID, Integer> entry : other.blockedUntilTickByEntity.entrySet()) {
+                if (entry.getValue().intValue() > currentTick) {
+                    this.blockedUntilTickByEntity.merge(entry.getKey(), entry.getValue(), Math::max);
+                }
+            }
+        }
+    }
+
+    /**
      * Refreshes the chunks this train is occupying. When the train keeps chunks loaded,
      * makes sure to load the new chunks and allow old chunks to unload again.
      * 
@@ -1837,7 +2035,8 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
         }
     }
 
-    protected void doPhysics(TrainCarts plugin) {
+    @Override
+    public void onTick() {
         // NOP if unloaded
         // This should never happen, so remove the group as a precaution
         // Somehow it got re-added again.
@@ -1904,7 +2103,7 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
         }
 
         // If physics disabled this tick, cut off here.
-        if (!plugin.getTrainUpdateController().isTicking()) {
+        if (!traincarts.getTrainUpdateController().isTicking()) {
             return;
         }
 
@@ -1912,7 +2111,7 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
             double totalforce = this.getAverageForce();
             double speedlimit = this.getProperties().getSpeedLimit();
             double realtimeFactor = this.getProperties().hasRealtimePhysics()
-                    ? plugin.getTrainUpdateController().getRealtimeFactor() : 1.0;
+                    ? traincarts.getTrainUpdateController().getRealtimeFactor() : 1.0;
 
             if ((realtimeFactor*totalforce) > 0.4 && (realtimeFactor*speedlimit) > 0.4) {
                 this.updateStepCount = (int) Math.ceil((realtimeFactor*speedlimit) / 0.4);
@@ -1966,8 +2165,8 @@ public class MinecartGroup extends MinecartGroupStore implements IPropertiesHold
             //this group is gone
         } catch (Throwable t) {
             final TrainProperties p = getProperties();
-            plugin.log(Level.SEVERE, "Failed to perform physics on train '" + p.getTrainName() + "' at " + p.getLocation() + ":");
-            plugin.handle(t);
+            traincarts.log(Level.SEVERE, "Failed to perform physics on train '" + p.getTrainName() + "' at " + p.getLocation() + ":");
+            traincarts.handle(t);
         }
     }
 

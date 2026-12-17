@@ -1,12 +1,10 @@
-package com.bergerkiller.bukkit.tc;
+package com.bergerkiller.bukkit.tc.controller.player.interaction;
 
 import com.bergerkiller.bukkit.common.Common;
-import com.bergerkiller.bukkit.common.Task;
 import com.bergerkiller.bukkit.common.collections.ImplicitlySharedSet;
 import com.bergerkiller.bukkit.common.conversion.type.HandleConversion;
 import com.bergerkiller.bukkit.common.events.PacketReceiveEvent;
 import com.bergerkiller.bukkit.common.events.PacketSendEvent;
-import com.bergerkiller.bukkit.common.internal.CommonBootstrap;
 import com.bergerkiller.bukkit.common.internal.CommonCapabilities;
 import com.bergerkiller.bukkit.common.protocol.CommonPacket;
 import com.bergerkiller.bukkit.common.protocol.PacketListener;
@@ -14,19 +12,23 @@ import com.bergerkiller.bukkit.common.protocol.PacketType;
 import com.bergerkiller.bukkit.common.utils.CommonUtil;
 import com.bergerkiller.bukkit.common.utils.WorldUtil;
 import com.bergerkiller.bukkit.common.wrappers.HumanHand;
+import com.bergerkiller.bukkit.tc.TCConfig;
+import com.bergerkiller.bukkit.tc.TCSeatChangeListener;
+import com.bergerkiller.bukkit.tc.TrainCarts;
 import com.bergerkiller.bukkit.tc.attachments.api.Attachment;
+import com.bergerkiller.bukkit.tc.attachments.api.AttachmentViewer;
 import com.bergerkiller.bukkit.tc.controller.MinecartGroup;
 import com.bergerkiller.bukkit.tc.controller.MinecartGroupStore;
 import com.bergerkiller.bukkit.tc.controller.MinecartMember;
+import com.bergerkiller.bukkit.tc.controller.MinecartMemberStore;
+import com.bergerkiller.bukkit.tc.controller.player.SpectatedFakePlayer;
+import com.bergerkiller.bukkit.tc.controller.player.TrainCartsAttachmentViewer;
 import com.bergerkiller.bukkit.tc.events.attachment.AttachmentInteractEvent;
 import com.bergerkiller.generated.net.minecraft.network.protocol.game.ServerboundAttackPacketHandle;
 import com.bergerkiller.generated.net.minecraft.network.protocol.game.ServerboundPlayerInputPacketHandle;
 import com.bergerkiller.generated.net.minecraft.network.protocol.game.ServerboundInteractPacketHandle;
 import com.bergerkiller.generated.net.minecraft.world.entity.player.PlayerHandle;
 
-import java.util.HashMap;
-import java.util.Iterator;
-import java.util.Map;
 import java.util.function.Consumer;
 
 import org.bukkit.Location;
@@ -34,44 +36,40 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.player.PlayerInteractAtEntityEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.inventory.EquipmentSlot;
-import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.util.Vector;
 
 /**
- * Temporary (???) packet listener to handle and cancel player SHIFT presses to cancel vehicle exit
+ * Processes incoming packets from the client and makes corrective changes to them, to make
+ * interactions with trains work properly:
+ * <ul>
+ *     <li>Handles the clicks on attachments and rewriting them as interactions with the actual minecart entity.</li>
+ *     <li>Handles the 'sneak' toggling by clients, to differentiate vehicle-exits as player-initiated or not</li>
+ *     <li>Handles clicks with blocks that were meant for the train occupying that space</li>
+ * </ul>
+ * Includes utility methods that can be called to fake/initiate interactions done by players.
  */
-class TCPacketListener implements PacketListener {
-    public static final int ATTACK_SUPPRESS_DURATION = 250; // 250ms
+public class TrainCartsPlayerInteractionHandler implements PacketListener {
     public static final PacketType[] LISTENED_TYPES = new PacketType[] {
-            PacketType.IN_STEER_VEHICLE, PacketType.IN_INTERACT, PacketType.IN_ATTACK, PacketType.IN_PLAYER_COMMAND
+            /** Normal entity click interaction handling / sneak handling */
+            PacketType.IN_STEER_VEHICLE,
+            PacketType.IN_INTERACT,
+            PacketType.IN_ATTACK,
+            PacketType.IN_PLAYER_COMMAND,
+
+            /** Block optimization handling */
+            PacketType.IN_USE_ITEM,
+            PacketType.IN_USE_ITEM_ON,
+            PacketType.IN_SWING,
+            PacketType.IN_PUNCH, // Drop once BKCommonLib 2.0.5 or later is a hard-dep
+            PacketType.IN_PLAYER_ACTION
     };
 
-    /**
-     * After Minecraft 26.1 the interact-at position is expected to always be present. But before, the with and without at position
-     * had completely different handlers. And for things to work properly, we must null out any at position.
-     */
-    private static final boolean INTERACT_REWRITE_KEEP_AT = CommonBootstrap.evaluateMCVersion(">=", "26.1");
-
     private final TrainCarts traincarts;
-    private final Map<Player, Long> lastHitTime = new HashMap<Player, Long>();
+    private final BlockInteractionOptimizer optimizer;
 
-    public TCPacketListener(TrainCarts traincarts) {
+    public TrainCartsPlayerInteractionHandler(TrainCarts traincarts) {
         this.traincarts = traincarts;
-    }
-
-    public void suppressAttacksFor(Player player, int durationMillis) {
-        synchronized (lastHitTime) {
-            if (lastHitTime.isEmpty()) {
-                new HitTimeCleanTask(traincarts).start(1, 1);
-            }
-            lastHitTime.put(player, System.currentTimeMillis() + durationMillis);
-        }
-    }
-
-    public boolean isAttackSuppressed(Player player) {
-        synchronized (lastHitTime) {
-            return lastHitTime.containsKey(player);
-        }
+        this.optimizer = new BlockInteractionOptimizer(this, traincarts);
     }
 
     @Override
@@ -122,6 +120,29 @@ class TCPacketListener implements PacketListener {
     public void onPacketReceive(PacketReceiveEvent event) {
         CommonPacket packet = event.getPacket();
         Player player = event.getPlayer();
+
+        // If in spectator fake player mode, handle the same packets there. Usually cancels
+        // the original packet while handling something itself.
+        {
+            AttachmentViewer viewer = traincarts.getAttachmentViewer(player);
+            if (viewer instanceof TrainCartsAttachmentViewer) {
+                SpectatedFakePlayer clientActiveSFP = ((TrainCartsAttachmentViewer) viewer).getClientActiveSpectatedFakePlayer();
+                if (clientActiveSFP != null) {
+                    clientActiveSFP.getSpectatorInteractionSimulator().handleReceivedPacket(event);
+                    if (event.isCancelled()) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // If disabled, do nothing
+        if (TCConfig.optimizeInteraction) {
+            this.optimizer.handlePacketReceive(event);
+            if (event.isCancelled()) {
+                return;
+            }
+        }
 
         // Note: sometimes an unmount packet is sent before the player is actually inside a vehicle.
         // However, this could also be because of a virtual invisible entity being controlled by the player.
@@ -205,6 +226,7 @@ class TCPacketListener implements PacketListener {
                 if (player.getVehicle() == null) {
                     TCSeatChangeListener.markForUnmounting(traincarts, player);
                 } else if (!traincarts.handlePlayerVehicleChange(player, null)) {
+                    sneaking = Boolean.FALSE;
                     packet_use = ServerboundInteractPacketHandle.withUsingSecondaryAction(packet_use, false);
                     event.setPacket(packet_use);
                 }
@@ -222,48 +244,85 @@ class TCPacketListener implements PacketListener {
                 return;
             }
 
-            // Find all Minecart entities that are nearby the player
-            Location eyeLoc = event.getPlayer().getEyeLocation();
+            // Save
+            final Location eyeLoc = event.getPlayer().getEyeLocation();
+
+            // Handle the click using the MinecartGroup the player's own vehicle is part of, if any
+            // It's better to check for this one first, as it's most likely to intercept the click, avoiding a global iteration
+            MinecartMember<?> playerVehicleMember = MinecartMemberStore.getFromEntity(player.getVehicle());
+            MinecartGroup playerVehicleGroup = (playerVehicleMember != null && playerVehicleMember.hasInitializedGroup())
+                    ? playerVehicleMember.getGroup() : null;
+            if (playerVehicleGroup != null && handleInteractionWithGroup(player, sneaking, eyeLoc, playerVehicleGroup, entityId, packet_use)) {
+                event.setCancelled(true);
+                return;
+            }
+
+            // Try all groups (near to player)
             try (ImplicitlySharedSet<MinecartGroup> groups = MinecartGroupStore.getGroups().clone()) {
                 for (MinecartGroup group : groups) {
-                    if (group.getWorld() != eyeLoc.getWorld()) {
-                        continue;
-                    }
-
-                    for (MinecartMember<?> member : group) {
-                        if (!member.getAttachments().isViewer(event.getPlayer())) {
-                            continue; // If not visible, don't loop through the model to check this
-                        }
-                        Attachment clickedAttachment = member.getAttachments().findAttachmentByEntityId(entityId);
-                        if (clickedAttachment == null) {
-                            continue; // Id is not used in the model
-                        }
-
-                        // Interaction with position fires for all entities including Armorstands
-                        // Before 26.1, it only fires without position for interactable entities, like Minecarts
-                        // Since it fires with position also for Minecarts, it is easier to ignore the one without
-                        // and do all handling with the one that has position.
-                        if (!packet_use.hasInteractAtPosition()) {
-                            event.setCancelled(true);
-                            return;
-                        }
-
-                        // Cancel the interaction and handle this ourselves.
-                        handleInteractionWithAttachment(member, new AttachmentInteractEvent(
-                                event.getPlayer(),
-                                false,
-                                packet_use.getHand(event.getPlayer()),
-                                sneaking,
-                                entityId,
-                                clickedAttachment,
-                                packet_use.getInteractAtPosition()
-                        ));
+                    if (group != playerVehicleGroup && handleInteractionWithGroup(player, sneaking, eyeLoc, group, entityId, packet_use)) {
                         event.setCancelled(true);
                         return;
                     }
                 }
             }
         }
+    }
+
+    /**
+     * Handles an interaction with a particular MinecartGroup, if the entityId is part of it. If so, the interaction is handled and true is returned.
+     *
+     * @param player Player that interacted
+     * @param sneaking Tri-state sneaking state of the player during the click (null if none supplied)
+     * @param eyeLoc Player Eye-Location at the time of the click
+     * @param group MinecartGroup to probe
+     * @param entityId Entity ID the player clicked
+     * @param packet_use Original interact packet
+     * @return True if the interaction was handled (intercepted), and server-side handling should be skipped
+     */
+    private boolean handleInteractionWithGroup(
+            final Player player,
+            final Boolean sneaking,
+            final Location eyeLoc,
+            final MinecartGroup group,
+            final int entityId,
+            final ServerboundInteractPacketHandle packet_use
+    ) {
+        if (group.getWorld() != eyeLoc.getWorld()) {
+            return false;
+        }
+
+        for (MinecartMember<?> member : group) {
+            if (!member.getAttachments().isViewer(player)) {
+                continue; // If not visible, don't loop through the model to check this
+            }
+            Attachment clickedAttachment = member.getAttachments().findAttachmentByEntityId(entityId);
+            if (clickedAttachment == null) {
+                continue; // Id is not used in the model
+            }
+
+            // Interaction with position fires for all entities including Armorstands
+            // Before 26.1, it only fires without position for interactable entities, like Minecarts
+            // Since it fires with position also for Minecarts, it is easier to ignore the one without
+            // and do all handling with the one that has position.
+            if (!packet_use.hasInteractAtPosition()) {
+                return true; // handled
+            }
+
+            // Cancel the interaction and handle this ourselves.
+            handleInteractionWithAttachment(member, new AttachmentInteractEvent(
+                    player,
+                    false,
+                    packet_use.getHand(player),
+                    sneaking,
+                    entityId,
+                    clickedAttachment,
+                    packet_use.getInteractAtPosition()
+            ));
+            return true; // Handled
+        }
+
+        return false;
     }
 
     private void applySneaking(final AttachmentInteractEvent event) {
@@ -290,7 +349,7 @@ class TCPacketListener implements PacketListener {
                     // Validate that the clicked attachment is still there and is the one that was clicked
                     // Some weird asynchronous access could break this.
                     AttachmentInteractEvent eventMut = event;
-                    if (!event.getAttachment().isAttached() || !event.getAttachment().containsEntityId(event.getInteractedEntityId())) {
+                    if (!event.getAttachment().isAttached() || (event.getInteractedEntityId() != -1 && !event.getAttachment().containsEntityId(event.getInteractedEntityId()))) {
                         Attachment attachment = member.getAttachments().findAttachmentByEntityId(event.getInteractedEntityId());
                         if (attachment == null || attachment == event.getAttachment()) {
                             return; // Bugged?
@@ -430,26 +489,4 @@ class TCPacketListener implements PacketListener {
         member.onInteractBy(player, hand, atPosition);
     }
 
-    private final class HitTimeCleanTask extends Task {
-
-        public HitTimeCleanTask(JavaPlugin plugin) {
-            super(plugin);
-        }
-
-        @Override
-        public void run() {
-            synchronized (lastHitTime) {
-                long timeout = System.currentTimeMillis();
-                Iterator<Long> iter = lastHitTime.values().iterator();
-                while (iter.hasNext()) {
-                    if (timeout >= iter.next().longValue()) {
-                        iter.remove();
-                    }
-                }
-                if (lastHitTime.isEmpty()) {
-                    this.stop();
-                }
-            }
-        }
-    }
 }
