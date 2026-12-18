@@ -774,6 +774,10 @@ final class WorldRailLookupImpl implements WorldRailLookup {
             }
             cache.put(createCacheKey(newBucket.blockPosition()), newBucket);
 
+            // The NONE bucket has no signs to carry over. Detector regions put one at each of their
+            // rails before anything looks those rails up, so this can be the first time they are used.
+            newBucket.signs = RailLookup.discoverSignsAtRailPiece(newBucket);
+
             return newBucket;
         }
 

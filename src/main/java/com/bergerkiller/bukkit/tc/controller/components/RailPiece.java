@@ -221,11 +221,14 @@ public class RailPiece {
 
     protected RailLookup.CachedRailPiece accessCache() {
         RailLookup.CachedRailPiece cached = this.cached;
-        if (cached.verify()) {
-            return cached;
-        } else {
-            return this.cached = this.railLookup().lookupCachedRailPiece(this.offlineBlock, this.block, this.type);
+        if (!cached.verify()) {
+            this.cached = cached = this.railLookup().lookupCachedRailPiece(this.offlineBlock, this.block, this.type);
+
+            // The lookup returns what is already cached as-is. That can be out of date or awaiting
+            // a refresh, as entries with members or detector regions stay cached without being used.
+            cached.verify();
         }
+        return cached;
     }
 
     protected RailLookup.CachedRailPiece accessCacheExists() {
