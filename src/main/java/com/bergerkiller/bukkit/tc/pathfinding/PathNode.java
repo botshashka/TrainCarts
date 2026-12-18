@@ -277,11 +277,30 @@ public class PathNode {
     }
 
     /**
-     * Removes this node and all names associated with it.
+     * Removes this node and all names associated with it. The nodes that led to it are
+     * scheduled for recalculation, so that they connect to what lies past it instead.
      */
     public void remove() {
+        List<PathNode> leadingHere = new ArrayList<>();
+        for (PathNode node : world.getNodes()) {
+            if (node != this && node.isNeighbour(this)) {
+                leadingHere.add(node);
+            }
+        }
         this.clear();
         world.removeFromMapping(this);
+        for (PathNode node : leadingHere) {
+            world.getProvider().scheduleNode(node);
+        }
+    }
+
+    private boolean isNeighbour(PathNode node) {
+        for (PathConnection neighbour : this.neighbors) {
+            if (neighbour.destination == node) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
