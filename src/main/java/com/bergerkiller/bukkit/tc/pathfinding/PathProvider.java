@@ -33,6 +33,7 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -678,7 +679,9 @@ public class PathProvider extends Task implements LibraryComponent, TrainCarts.P
                     // Track type can not be identified
                     continue;
                 }
-                if (node.containsSwitcher()) {
+                // Rails that can not be switched report no junctions. A switcher sign there has nothing
+                // to branch off to, so it is passed through like a destination is.
+                if (node.containsSwitcher() && !startType.getJunctions(startRail).isEmpty()) {
                     if (DEBUG_MODE) {
                         getTrainCarts().log(Level.INFO, "NODE " + node.getDisplayName() + " CONTAINS A SWITCHER, BRANCHING OFF");
                     }
@@ -706,6 +709,16 @@ public class PathProvider extends Task implements LibraryComponent, TrainCarts.P
                     // Find junctions
                     Block railBlock = state1.railBlock();
                     List<RailJunction> junctions = state1.railPiece().getJunctions();
+                    if (junctions.isEmpty()) {
+                        // Rails that can not be switched (powered, activator, detector) still lead
+                        // somewhere at both ends. Name those ends, so the path continues past them.
+                        RailPath path = state1.loadRailLogic().getPath();
+                        if (!path.isEmpty()) {
+                            junctions = Arrays.asList(
+                                    new RailJunction("1", path.getStartPosition()),
+                                    new RailJunction("2", path.getEndPosition()));
+                        }
+                    }
                     if (!junctions.isEmpty()) {
                         // Create opposite direction state
                         RailState state2 = state1.clone();
